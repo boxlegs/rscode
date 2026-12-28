@@ -374,8 +374,8 @@ fn refused_replacement_keeps_the_permitted_running_version() {
     let old = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
     let before = std::fs::read(&fixture.extensions.extensions_file).unwrap();
     let new = fixture.extensions.prepare_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
-    assert_eq!(fixture.extensions.removed().unwrap()["port.sample-1.0.0"], true);
-    assert_eq!(fixture.extensions.scan().unwrap()[0].description["version"], "2.0.0");
+    assert!(fixture.extensions.removed().unwrap().is_empty());
+    assert_eq!(fixture.extensions.scan().unwrap()[0].description["version"], "1.0.0");
     let mut window = WindowExtensions { builtins: Vec::new(), running: vec![old.clone()], user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
     let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
     window.user.allowed.set(Some(&json!({"port.sample":["1.0.0"]})));
@@ -389,14 +389,16 @@ fn refused_replacement_keeps_the_permitted_running_version() {
 }
 
 #[test]
-fn expired_waiver_after_commit_restores_an_absent_profile() {
+fn expired_waiver_never_publishes_the_pending_install() {
     let fixture = Fixture::new("expired-after-commit");
     let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
     let gallery = GalleryExtension { id: "port.sample".into(), version: "1.0.0".into(), target_platform: "universal", ..Default::default() };
     window.user.allowed.set(Some(&json!({"port":true})));
     let pending = window.user.install_gallery_with_consent(&fixture.vsix("1.0.0", "^1.80.0"), &gallery, true).unwrap();
     let location = pending.extension.location.clone();
-    assert!(window.user.extensions_file.exists());
+    assert!(!window.user.extensions_file.exists());
+    assert!(fixture.extensions.read_profile_inner(&fixture.extensions.extensions_file, false).unwrap().is_empty());
+    assert!(!location.exists());
     window.user.allowed.set(None);
     let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
     assert_eq!(window.admit(&mut Session::new(host), pending).unwrap_err().to_string(), EXPIRED_WAIVER);
@@ -474,4 +476,132 @@ fn changing_policy_does_not_wait_for_install_disk_io() {
     });
     assert!(user.scan().unwrap().is_empty());
     assert!(!user.folder.join("port.sample-1.0.0").exists());
+}
+
+#[test]
+fn legacy_user_builtin_is_subject_to_policy() {
+    let fixture = Fixture::new("legacy-builtin");
+    let user = &fixture.extensions;
+    user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let mut profile = user.profile().unwrap();
+    profile[0]["metadata"]["isBuiltin"] = json!(true);
+    user.write_profile(&user.extensions_file, &profile).unwrap();
+    let installed = user.scan().unwrap();
+    assert_eq!(installed[0].description["isBuiltin"], true);
+    assert!(!allowed_extensions::is_exempt(&installed[0]));
+    user.allowed.set(Some(&json!({})));
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: user.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    assert!(window.run(&mut Session::new(host), Job::Delta(installed, Vec::new())).unwrap().is_empty());
+}
+
+#[test]
+fn only_gallery_metadata_can_supply_the_publisher_organization() {
+    let mut fixture = Fixture::new("publisher-org");
+    fixture.extensions.allowed = AllowedExtensions::new(None, &["Microsoft".into()]);
+    let user = &fixture.extensions;
+    for name in ["top", "embedded"] {
+        let mut manifest = json!({"name":name,"publisher":"other","version":"1.0.0","engines":{"vscode":"*"}});
+        if name == "top" {
+            manifest["publisherDisplayName"] = json!("Microsoft");
+        } else {
+            manifest["__metadata"] = json!({"publisherDisplayName":"Microsoft"});
+        }
+        let path = fixture.root.join(format!("{name}.vsix"));
+        std::fs::write(&path, write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+        user.install_vsix(&path).unwrap();
+    }
+    user.allowed.set(Some(&json!({"microsoft":true})));
+    for rebuild in [false, true] {
+        if rebuild {
+            std::fs::remove_file(&user.extensions_file).unwrap();
+        }
+        let scanned = user.scan().unwrap();
+        assert_eq!(scanned.len(), 2);
+        assert!(scanned.iter().all(|extension| user.allowed.local(extension).is_err()));
+    }
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "1.0.0".into(), publisher_display_name: "Microsoft".into(), target_platform: "universal", ..Default::default() };
+    let trusted = user.install_gallery(&fixture.vsix("1.0.0", "^1.80.0"), &gallery).unwrap();
+    assert!(user.allowed.local(&trusted).is_ok());
+    assert!(user.allowed.local(&user.scan().unwrap().into_iter().find(|extension| extension.id.eq_ignore_ascii_case("port.sample")).unwrap()).is_ok());
+}
+
+#[test]
+fn rollback_preserves_other_profile_and_removal_entries() {
+    let fixture = Fixture::new("rollback-entries");
+    let user = &fixture.extensions;
+    let file = &user.extensions_file;
+    let installed = profile_entry("port.sample", "2.0.0", &user.folder.join("port.sample-2.0.0"), Value::Null);
+    let old = profile_entry("port.sample", "1.0.0", &user.folder.join("port.sample-1.0.0"), Value::Null);
+    let other = profile_entry("other.ext", "1.0.0", &user.folder.join("other.ext-1.0.0"), Value::Null);
+    for created in [true, false] {
+        user.write_profile(file, std::slice::from_ref(&installed)).unwrap();
+        let rollback = ProfileRollback { file, created, installed: installed.clone(), replaced: if created { vec![] } else { vec![old.clone()] } };
+        user.write_profile(file, &[installed.clone(), other.clone()]).unwrap();
+        std::fs::write(user.folder.join(".obsolete"), r#"{"other.ext-0.9.0":true}"#).unwrap();
+        rollback.restore(user).unwrap();
+        let mut expected = vec![other.clone()];
+        if !created {
+            expected.push(old.clone());
+        }
+        assert_eq!(user.profile().unwrap(), expected);
+        assert_eq!(user.removed().unwrap()["other.ext-0.9.0"], true);
+    }
+    user.write_profile(file, std::slice::from_ref(&installed)).unwrap();
+    ProfileRollback { file, created: true, installed, replaced: vec![] }.restore(user).unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn failed_removal_list_commit_restores_the_previous_version() {
+    let fixture = Fixture::new("failed-removal-list");
+    let user = &fixture.extensions;
+    let old = user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let pending = user.prepare_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
+    std::fs::create_dir(user.folder.join(".obsolete")).unwrap();
+    assert!(pending.commit(user).is_err());
+    assert_eq!(user.scan().unwrap()[0].location, old.location);
+    assert!(!user.folder.join("port.sample-2.0.0").exists());
+}
+
+#[test]
+fn refusal_survives_cleanup_failure_and_restores_the_backup() {
+    let fixture = Fixture::new("backup-restore");
+    let user = &fixture.extensions;
+    let vsix = fixture.vsix("1.0.0", "^1.80.0");
+    let old = user.install_vsix(&vsix).unwrap();
+    std::fs::write(old.location.join("original"), "old").unwrap();
+    let pending = user.prepare_vsix(&vsix).unwrap();
+    // A file can be renamed away, but remove_dir_all then fails.
+    std::fs::remove_dir_all(&old.location).unwrap();
+    std::fs::write(&old.location, "file").unwrap();
+    user.allowed.set(Some(&json!({})));
+    let error = pending.commit(user).unwrap_err();
+    assert!(matches!(error.downcast_ref::<crate::stores::vscode::InstallError>(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
+    assert!(error.to_string().contains("cleanup failed"));
+    assert_eq!(std::fs::read_to_string(old.location.join("original")).unwrap(), "old");
+}
+
+#[test]
+fn queued_refused_replacement_keeps_the_running_version() {
+    use std::io::Write;
+    use crate::frame::{Frame, FrameType, encode_frame};
+    use crate::rpc::{Message, Reply, encode};
+    let fixture = Fixture::new("queued-replacement");
+    let user = &fixture.extensions;
+    let old = user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let new = user.install_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: user.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    let (host, mut peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    let mut replies = Vec::new();
+    for id in 1..=2 {
+        encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: encode(&Message::ReplyOk { req: id, value: Reply::Empty }) }, &mut replies);
+    }
+    peer.write_all(&replies).unwrap();
+    let mut session = Session::new(host);
+    window.run(&mut session, Job::Delta(vec![old], vec![])).unwrap();
+    user.allowed.set(Some(&json!({"port.sample":["1.0.0"]})));
+    let running = window.run(&mut session, Job::Delta(vec![new], vec!["port.sample".into()])).unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].description["version"], "1.0.0");
 }

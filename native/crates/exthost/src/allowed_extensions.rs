@@ -15,6 +15,12 @@ use crate::extension_validator::semver_version;
 use crate::scan::ScannedExtension;
 use crate::stores::{GalleryExtension, UNDEFINED, UNIVERSAL};
 
+/// extensionEnablementService.ts exempts system extensions and development paths.
+pub fn is_exempt(extension: &ScannedExtension) -> bool {
+    let description = &extension.description;
+    (description["isBuiltin"] == true && description["isUserBuiltin"] != true) || description["isUnderDevelopment"] == true
+}
+
 /// `AllowedExtensionsConfigKey`.
 pub const SETTING: &str = "extensions.allowed";
 

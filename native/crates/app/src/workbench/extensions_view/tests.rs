@@ -241,6 +241,14 @@ fn the_allowed_list_disables_user_extensions_at_startup() {
         std::fs::write(folder.join("package.json"), manifest.to_string()).unwrap();
         exthost::scan::scan_extension(&folder, is_builtin).unwrap()
     };
+    let mut legacy = scan("legacy", "1.0.0", true);
+    Arc::make_mut(&mut legacy.description)["isUserBuiltin"] = json!(true);
+    let legacy = [legacy];
+    let denied = disallowed_ids(&legacy, &AllowedExtensions::new(Some(&json!({})), &[]));
+    assert!(denied.contains("test.legacy"));
+    let inputs = enablement_inputs(&legacy, &[], false, &[], None, None, &denied);
+    let enablement = Enablement { profile: &mut storage::Storage::in_memory(), workspace: None, virtual_workspace: false };
+    assert_eq!(enablement.state(&inputs, 0), EnablementState::DisabledByAllowlist);
     let mut pre_release = scan("pre", "2.0.0", false);
     Arc::make_mut(&mut pre_release.description)["preRelease"] = json!(true);
     let extensions = [scan("one", "1.0.0", false), scan("two", "1.0.0", false), scan("builtin", "1.0.0", true), scan("dev", "1.0.0", false), pre_release];

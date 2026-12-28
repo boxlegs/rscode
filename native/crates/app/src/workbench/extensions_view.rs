@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use exthost::allowed_extensions::AllowedExtensions;
+use exthost::allowed_extensions::{self, AllowedExtensions};
 use exthost::extension_management::{Job, UserExtensions, add_user_extensions};
 use exthost::stores::{ExtensionInfo, GalleryExtension, QueryOptions, StoreKind};
 use exthost::scan::ScannedExtension;
@@ -414,7 +414,7 @@ fn disallowed_ids(extensions: &[ScannedExtension], allowed: &AllowedExtensions) 
     if !allowed.restricts() {
         return HashSet::new();
     }
-    extensions.iter().filter(|extension| extension.description["isBuiltin"] != true && allowed.local(extension).is_err()).map(|extension| extension.id.clone()).collect()
+    extensions.iter().filter(|extension| !allowed_extensions::is_exempt(extension) && allowed.local(extension).is_err()).map(|extension| extension.id.clone()).collect()
 }
 
 fn enablement_inputs<'a>(extensions: &'a [ScannedExtension], disabled_in_env: &[String], disable_all: bool, development: &[String], bisect: Option<&BisectState>, virtual_workspace: Option<&Value>, disallowed: &HashSet<String>) -> Vec<EnablementInput<'a>> {
@@ -435,7 +435,7 @@ fn enablement_inputs<'a>(extensions: &'a [ScannedExtension], disabled_in_env: &[
                 is_valid: true,
                 // extensionEnablementService.ts asks about `ExtensionType.User` only; abstractExtensionService.ts never
                 // disables the extension under development.
-                disallowed: !is_builtin && !under_development && disallowed.contains(&extension.id),
+                disallowed: !allowed_extensions::is_exempt(extension) && !under_development && disallowed.contains(&extension.id),
                 virtual_workspace_support: crate::extension_enablement::virtual_workspace_support(id, &extension.description, &configured),
             }
         })

@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use config::registry::Registry;
 
-use crate::allowed_extensions::AllowedExtensions;
+use crate::allowed_extensions::{self, AllowedExtensions};
 use crate::extension_validator::{is_engine_valid, semver_version, validate_extension_manifest};
 use crate::stores::{GalleryExtension, STORE_KEY, StoreKind, extension_key, is_folder_name};
 use crate::main_thread_configuration::changed_args;
@@ -42,49 +42,86 @@ pub struct UserExtensions {
 
 const EXPIRED_WAIVER: &str = "The allowed list changed. Confirm publisher trust and try again.";
 
+struct ProfileRollback<'a> {
+    file: &'a Path,
+    created: bool,
+    installed: Value,
+    replaced: Vec<Value>,
+}
+
+impl ProfileRollback<'_> {
+    fn restore(self, user: &UserExtensions) -> anyhow::Result<()> {
+        if !self.file.try_exists()? {
+            return Ok(());
+        }
+        let mut entries = user.read_profile_inner(self.file, false)?;
+        let Some(index) = entries.iter().position(|entry| entry == &self.installed) else { return Ok(()) };
+        entries.remove(index);
+        entries.extend(self.replaced);
+        if self.created && entries.is_empty() {
+            std::fs::remove_file(self.file)?;
+            return Ok(());
+        }
+        user.write_profile(self.file, &entries)
+    }
+}
+
+fn with_cleanup(error: anyhow::Error, cleanup: anyhow::Result<()>) -> anyhow::Error {
+    match cleanup {
+        Ok(()) => error,
+        Err(failure) => {
+            let message = format!("{error}: cleanup failed: {failure:#}");
+            error.context(message)
+        }
+    }
+}
+
 #[derive(Debug)]
-struct ProfileRollback {
-    file: PathBuf,
-    previous: Option<Vec<u8>>,
-    removed: Map<String, Value>,
-    extracted: Option<PathBuf>,
+struct StagedFolder {
+    location: PathBuf,
     backup: Option<PathBuf>,
 }
 
-impl ProfileRollback {
+impl StagedFolder {
     fn restore(self, user: &UserExtensions) -> anyhow::Result<()> {
-        match self.previous {
-            Some(bytes) => std::fs::write(&self.file, bytes)?,
-            None if self.file.exists() => std::fs::remove_file(&self.file)?,
-            None => {}
+        if self.backup.is_none() && user.locations_in_profiles().contains(&self.location) {
+            return Ok(());
         }
-        user.write_removed(&self.removed)?;
-        if let Some(location) = self.extracted {
-            if self.backup.is_some() || !user.locations_in_profiles().contains(&location) {
-                delete_folder(&location)?;
-            }
-            if let Some(backup) = self.backup {
-                std::fs::rename(backup, location)?;
-            }
+        let deleted = delete_folder(&self.location);
+        if let Some(backup) = self.backup && !self.location.try_exists()? {
+            std::fs::rename(backup, self.location)?;
         }
-        Ok(())
+        deleted
     }
 }
 
 #[derive(Debug)]
 struct PendingInstall {
     extension: ScannedExtension,
-    rollback: ProfileRollback,
+    file: PathBuf,
+    entry: Value,
+    key: String,
+    extracted: Option<StagedFolder>,
     waiver: Option<GalleryExtension>,
 }
 
 impl PendingInstall {
-    fn finish(self) -> ScannedExtension {
-        if let Some(backup) = self.rollback.backup {
+    fn commit(mut self, user: &UserExtensions) -> anyhow::Result<ScannedExtension> {
+        let result = self.check_admission(user).and_then(|()| {
+            if let Some(folder) = &mut self.extracted && folder.location != self.extension.location {
+                std::fs::rename(&folder.location, &self.extension.location)?;
+                folder.location.clone_from(&self.extension.location);
+            }
+            user.add_to_profile(&self.file, self.entry, Some(&self.key))
+        });
+        if let Err(error) = result {
+            return Err(with_cleanup(error, self.extracted.map_or(Ok(()), |folder| folder.restore(user))));
+        }
+        if let Some(backup) = self.extracted.and_then(|folder| folder.backup) {
             // A leftover hidden backup is safe for startup cleanup.
             let _ = std::fs::remove_dir_all(backup);
         }
-        self.extension
+        Ok(self.extension)
     }
 
     fn check_admission(&self, user: &UserExtensions) -> anyhow::Result<()> {
@@ -92,7 +129,9 @@ impl PendingInstall {
         if let Some(gallery) = &self.waiver {
             anyhow::ensure!(policy.waives_publisher_consent(gallery), EXPIRED_WAIVER);
         }
-        anyhow::ensure!(self.extension.description["isBuiltin"] == true || policy.local(&self.extension).is_ok(), "The installed version is no longer allowed.");
+        if !allowed_extensions::is_exempt(&self.extension) {
+            policy.local(&self.extension).map_err(crate::stores::vscode::InstallError::NotAllowed)?;
+        }
         Ok(())
     }
 }
@@ -146,7 +185,7 @@ impl UserExtensions {
     /// `install(vsix)`: checks the engine, extracts into `<publisher>.<name>-<version>` and adds it to the profile,
     /// replacing other versions. Returns the installed extension as the host gets it.
     pub fn install_vsix(&self, vsix: &Path) -> anyhow::Result<ScannedExtension> {
-        self.prepare_vsix(vsix).map(PendingInstall::finish)
+        self.prepare_vsix(vsix)?.commit(self)
     }
 
     fn prepare_vsix(&self, vsix: &Path) -> anyhow::Result<PendingInstall> {
@@ -157,7 +196,7 @@ impl UserExtensions {
     /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,
     /// without that editor's `__metadata`.
     pub fn install_folder(&self, folder: &Path) -> anyhow::Result<ScannedExtension> {
-        self.prepare_folder(folder).map(PendingInstall::finish)
+        self.prepare_folder(folder)?.commit(self)
     }
 
     fn prepare_folder(&self, folder: &Path) -> anyhow::Result<PendingInstall> {
@@ -173,7 +212,7 @@ impl UserExtensions {
     /// `InstallGalleryExtensionTask`: the downloaded package of `gallery` (a VSIX, or a Zed package), which must be the
     /// extension and version it names. The same version already installed only gets the store's metadata.
     pub fn install_gallery(&self, package: &Path, gallery: &GalleryExtension) -> anyhow::Result<ScannedExtension> {
-        self.install_gallery_with_consent(package, gallery, false).map(PendingInstall::finish)
+        self.install_gallery_with_consent(package, gallery, false)?.commit(self)
     }
 
     fn install_gallery_with_consent(&self, package: &Path, gallery: &GalleryExtension, waived_by_list: bool) -> anyhow::Result<PendingInstall> {
@@ -323,52 +362,43 @@ impl UserExtensions {
         let file = if application_scoped { &default_file } else { &self.extensions_file };
         let staged = extract.then(|| self.extract(fill)).transpose()?;
         let mut backup = None;
-        let result = (|| -> anyhow::Result<_> {
+        let prepare = (|| -> anyhow::Result<()> {
+            // Check the removal list is readable before replacing a folder. Commit reads its latest contents.
+            self.removed()?;
             check_policy()?;
-            let previous = match std::fs::read(file) {
-                Ok(bytes) => Some(bytes),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            let removed = self.removed()?;
-            if let Some(temp) = &staged {
-                if location.exists() {
-                    let saved = self.folder.join(format!(".{}{}", unique_suffix(), DELETED_FOLDER_POSTFIX));
-                    std::fs::rename(&location, &saved).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
-                    backup = Some(saved);
-                }
+            if let Some(temp) = &staged && location.exists() {
+                let saved = self.folder.join(format!(".{}{}", unique_suffix(), DELETED_FOLDER_POSTFIX));
+                std::fs::rename(&location, &saved).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
+                backup = Some(saved);
                 std::fs::rename(temp, &location)?;
             }
-            Ok(ProfileRollback { file: file.clone(), previous, removed, extracted: staged.as_ref().map(|_| location.clone()), backup: backup.take() })
+            Ok(())
         })();
-        let rollback = match result {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                if let Some(temp) = staged {
-                    let _ = std::fs::remove_dir_all(temp);
-                }
-                if let Some(saved) = backup {
-                    std::fs::rename(saved, &location)?;
-                }
-                return Err(error);
+        if let Err(mut error) = prepare {
+            if let Some(temp) = staged {
+                error = with_cleanup(error, std::fs::remove_dir_all(temp).map_err(Into::into));
             }
-        };
-        let commit = || -> anyhow::Result<_> {
-            let metadata = Value::Object(metadata);
-            let extension = self.scan_valid(&location, &metadata)?;
-            self.unset_for_removal(&key)?;
-            check_policy()?;
-            self.add_to_profile(file, &id, version, &location, metadata)?;
-            check_policy()?;
-            Ok(extension)
-        };
-        match commit() {
-            Ok(extension) => Ok(PendingInstall { extension, rollback, waiver: gallery.filter(|_| waived_by_list).cloned() }),
-            Err(error) => {
-                rollback.restore(self)?;
-                Err(error)
+            if let Some(saved) = backup && !location.exists() {
+                error = with_cleanup(error, std::fs::rename(saved, &location).map_err(Into::into));
             }
+            return Err(error);
         }
+        // A second window can rebuild a missing default profile from visible folders before admission.
+        let extracted = staged.map(|temp| StagedFolder { location: if backup.is_some() { location.clone() } else { temp }, backup });
+        let metadata = Value::Object(metadata);
+        let scan_location = extracted.as_ref().map_or(&location, |folder| &folder.location);
+        let mut extension = match self.scan_valid(scan_location, &metadata) {
+            Ok(extension) => extension,
+            Err(error) => return Err(with_cleanup(error, extracted.map_or(Ok(()), |folder| folder.restore(self)))),
+        };
+        if scan_location != &location {
+            extension.location.clone_from(&location);
+            Arc::make_mut(&mut extension.description)["extensionLocation"] = file_uri(&location);
+        }
+        Ok(PendingInstall {
+            extension, file: file.clone(), entry: profile_entry(&id, version, &location, metadata),
+            key, extracted, waiver: gallery.filter(|_| waived_by_list).cloned(),
+        })
     }
 
     /// `UninstallExtensionInProfileTask`, then the folder is marked for removal as no profile has it
@@ -422,7 +452,7 @@ impl UserExtensions {
         let mut metadata = target.and_then(|target| target["metadata"].as_object().cloned()).unwrap_or_default();
         metadata.extend(entry["metadata"].as_object().cloned().unwrap_or_default());
         metadata.insert("isApplicationScoped".into(), json!(application_scoped));
-        self.add_to_profile(file, id, entry["version"].as_str().unwrap_or_default(), &self.entry_location(entry), Value::Object(metadata))
+        self.add_to_profile(file, profile_entry(id, entry["version"].as_str().unwrap_or_default(), &self.entry_location(entry), Value::Object(metadata)), None)
     }
 
     /// `ExtensionsScanner.cleanUp` at startup: deletes `.vsctmp` folders and the folders marked as removed.
@@ -503,6 +533,7 @@ impl UserExtensions {
             // Rebuilding a missing profile must not promote package metadata to a trusted exemption.
             if let Some(metadata) = metadata.as_object_mut() {
                 metadata.remove("isBuiltin");
+                metadata.remove("publisherDisplayName");
             }
             entries.push(profile_entry(&extension.id.to_lowercase(), &version, &child.path(), metadata));
         }
@@ -513,13 +544,21 @@ impl UserExtensions {
     }
 
     /// `addExtensionsToProfile`: other versions of the id leave the profile and are marked for removal.
-    fn add_to_profile(&self, file: &Path, id: &str, version: &str, location: &Path, metadata: Value) -> anyhow::Result<()> {
-        let mut profile = self.read_profile(file)?;
-        let replaced: Vec<Value> = profile.extract_if(.., |entry| entry_id(entry).eq_ignore_ascii_case(id)).collect();
-        profile.push(profile_entry(id, version, location, metadata));
+    fn add_to_profile(&self, file: &Path, installed: Value, unset: Option<&str>) -> anyhow::Result<()> {
+        let created = !file.try_exists()?;
+        let mut profile = self.read_profile_inner(file, false)?;
+        let mut replaced: Vec<Value> = profile.extract_if(.., |entry| entry_id(entry).eq_ignore_ascii_case(entry_id(&installed))).collect();
+        // A missing default profile is inferred from disk, including the just-extracted package.
+        if created {
+            replaced.retain(|entry| self.entry_location(entry) != self.entry_location(&installed));
+        }
+        profile.push(installed.clone());
         self.write_profile(file, &profile)?;
-        let other_versions: Vec<Value> = replaced.into_iter().filter(|entry| self.entry_location(entry) != location).collect();
-        self.set_for_removal(&other_versions)
+        let rollback = ProfileRollback { file, created, installed, replaced };
+        if let Err(error) = self.update_removed(&rollback.replaced, unset) {
+            return Err(with_cleanup(error, rollback.restore(self)));
+        }
+        Ok(())
     }
 
     fn write_profile(&self, file: &Path, entries: &[Value]) -> anyhow::Result<()> {
@@ -548,6 +587,7 @@ impl UserExtensions {
         crate::stores::static_registry::check_engine(&extension.description, &self.product_version)?;
         let description = Arc::make_mut(&mut extension.description).as_object_mut().expect("package.json is an object");
         description.remove("registrySource");
+        description.remove("publisherDisplayName");
         let mut metadata = description.remove("__metadata").unwrap_or(json!({}));
         if let (Some(metadata), Some(profile)) = (metadata.as_object_mut(), profile_metadata.as_object()) {
             metadata.extend(profile.clone());
@@ -560,7 +600,7 @@ impl UserExtensions {
             description["uuid"] = json!(uuid);
             description["identifier"]["uuid"] = json!(uuid);
         }
-        if let Some(name) = metadata["publisherDisplayName"].as_str() {
+        if let Some(name) = profile_metadata["publisherDisplayName"].as_str() {
             description["publisherDisplayName"] = json!(name);
         }
         if let Some(platform) = metadata["targetPlatform"].as_str() {
@@ -632,12 +672,25 @@ impl UserExtensions {
                 _ => Ok(()),
             };
         }
-        Ok(std::fs::write(file, serde_json::to_string(removed)?)?)
+        // Publish both the old-version marks and the new-version unmark in one final rename.
+        let temp = self.folder.join(format!(".obsolete.{}", unique_suffix()));
+        let result = std::fs::write(&temp, serde_json::to_vec(removed)?).and_then(|()| std::fs::rename(&temp, file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        Ok(result?)
     }
 
     /// ExtensionsWatcher `deleteExtensions`: only a folder no profile lists any more is marked.
     fn set_for_removal(&self, entries: &[Value]) -> anyhow::Result<()> {
+        self.update_removed(entries, None)
+    }
+
+    fn update_removed(&self, entries: &[Value], unset: Option<&str>) -> anyhow::Result<()> {
         let mut removed = self.removed()?;
+        if let Some(key) = unset {
+            removed.remove(key);
+        }
         let in_use = self.locations_in_profiles();
         for entry in entries {
             let location = self.entry_location(entry);
@@ -704,26 +757,26 @@ impl WindowExtensions {
             Job::Uninstall(id) => {
                 self.user.uninstall(&id)?;
                 let builtin = self.builtins.iter().find(|builtin| builtin.id.eq_ignore_ascii_case(&id)).cloned();
-                return self.apply_delta(session, builtin.into_iter().collect(), vec![id], None);
+                return self.apply_delta(session, builtin.into_iter().collect(), vec![id]);
             }
-            Job::Delta(mut to_add, to_remove) => {
-                to_add.retain(|extension| extension.description["isBuiltin"] == true || extension.description["isUnderDevelopment"] == true || self.user.allowed.local(extension).is_ok());
-                return self.apply_delta(session, to_add, to_remove, None);
+            Job::Delta(mut to_add, mut to_remove) => {
+                let policy = self.user.allowed.list();
+                let permitted = |extension: &ScannedExtension| allowed_extensions::is_exempt(extension) || policy.local(extension).is_ok();
+                let refused: std::collections::HashSet<_> = to_add.extract_if(.., |extension| !permitted(extension)).map(|extension| extension.id.to_lowercase()).collect();
+                to_remove.retain(|id| !refused.contains(&id.to_lowercase()) || !self.running.iter().any(|running| running.id.eq_ignore_ascii_case(id) && permitted(running)));
+                return self.apply_delta(session, to_add, to_remove);
             }
         };
         self.admit(session, install)
     }
 
     fn admit(&mut self, session: &mut Session, install: PendingInstall) -> anyhow::Result<Vec<ScannedExtension>> {
-        if let Err(error) = install.check_admission(&self.user) {
-            install.rollback.restore(&self.user)?;
-            return Err(error);
-        }
-        self.apply_delta(session, vec![install.extension.clone()], vec![install.extension.id.clone()], Some(install))
+        let extension = install.commit(&self.user)?;
+        let id = extension.id.clone();
+        self.apply_delta(session, vec![extension], vec![id])
     }
 
-    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, to_remove: Vec<String>, install: Option<PendingInstall>) -> anyhow::Result<Vec<ScannedExtension>> {
-        let admission = install.map(|pending| (pending, self.running.clone()));
+    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, to_remove: Vec<String>) -> anyhow::Result<Vec<ScannedExtension>> {
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
         let (to_add, mut to_remove) = session.applicable_delta(&to_add, &to_remove);
         let to_add: Vec<ScannedExtension> = to_add.into_iter().cloned().collect();
@@ -734,22 +787,7 @@ impl WindowExtensions {
         to_remove.extend(remapped.iter().map(|index| self.running[*index].id.to_lowercase()));
         let to_add: Vec<&ScannedExtension> = remapped.iter().map(|index| &self.running[*index]).chain(&self.running[kept..]).collect();
         let schema_event = Self::update_configuration(session, &self.running);
-        let accepted = if let Some((pending, previous)) = admission {
-            if let Err(error) = pending.check_admission(&self.user) {
-                self.running = previous;
-                Self::update_configuration(session, &self.running);
-                pending.rollback.restore(&self.user)?;
-                return Err(error);
-            }
-            Some(pending)
-        } else {
-            None
-        };
-        let result = session.delta_extensions(&to_add, &to_remove);
-        if let Some(install) = accepted {
-            install.finish();
-        }
-        result?;
+        session.delta_extensions(&to_add, &to_remove)?;
         if let Some(event) = schema_event {
             session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
         }
