@@ -372,11 +372,106 @@ fn expired_waiver_during_extraction_preserves_the_profile() {
 fn refused_replacement_keeps_the_permitted_running_version() {
     let fixture = Fixture::new("refused-replacement");
     let old = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
-    let new = fixture.extensions.install_vsix(&fixture.vsix("1.1.0", "^1.80.0")).unwrap();
+    let before = std::fs::read(&fixture.extensions.extensions_file).unwrap();
+    let new = fixture.extensions.prepare_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
+    assert_eq!(fixture.extensions.removed().unwrap()["port.sample-1.0.0"], true);
+    assert_eq!(fixture.extensions.scan().unwrap()[0].description["version"], "2.0.0");
     let mut window = WindowExtensions { builtins: Vec::new(), running: vec![old.clone()], user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
     let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
     window.user.allowed.set(Some(&json!({"port.sample":["1.0.0"]})));
-    assert!(window.apply_delta(&mut Session::new(host), vec![new], vec!["port.sample".into()], true).is_err());
+    assert!(window.admit(&mut Session::new(host), new).is_err());
     assert_eq!(window.running.len(), 1);
     assert_eq!(window.running[0].location, old.location);
+    assert_eq!(std::fs::read(&window.user.extensions_file).unwrap(), before);
+    assert!(window.user.removed().unwrap().is_empty());
+    assert!(!window.user.folder.join("port.sample-2.0.0").exists());
+    assert_eq!(window.user.scan().unwrap()[0].location, old.location);
+}
+
+#[test]
+fn expired_waiver_after_commit_restores_an_absent_profile() {
+    let fixture = Fixture::new("expired-after-commit");
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "1.0.0".into(), target_platform: "universal", ..Default::default() };
+    window.user.allowed.set(Some(&json!({"port":true})));
+    let pending = window.user.install_gallery_with_consent(&fixture.vsix("1.0.0", "^1.80.0"), &gallery, true).unwrap();
+    let location = pending.extension.location.clone();
+    assert!(window.user.extensions_file.exists());
+    window.user.allowed.set(None);
+    let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    assert_eq!(window.admit(&mut Session::new(host), pending).unwrap_err().to_string(), EXPIRED_WAIVER);
+    assert!(!window.user.extensions_file.exists());
+    assert!(!location.exists());
+    assert!(window.user.removed().unwrap().is_empty());
+    assert!(window.user.scan().unwrap().is_empty());
+    assert!(window.running.is_empty());
+}
+
+#[test]
+fn package_flags_cannot_exempt_a_user_extension_after_rescan() {
+    use std::io::Write;
+    use crate::frame::{Frame, FrameType, encode_frame};
+    use crate::rpc::{Message, Reply, encode};
+    let fixture = Fixture::new("package-flags");
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    for name in ["builtin", "dev", "plain"] {
+        let mut manifest = json!({"name":name,"publisher":"port","version":"1.0.0","engines":{"vscode":"*"}});
+        match name {
+            "builtin" => manifest["__metadata"] = json!({"isBuiltin":true}),
+            "dev" => manifest["isUnderDevelopment"] = json!(true),
+            _ => {}
+        }
+        let path = fixture.root.join(format!("{name}.vsix"));
+        std::fs::write(&path, write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+        window.user.install_vsix(&path).unwrap();
+    }
+    assert!(window.user.profile().unwrap().iter().all(|entry| entry["metadata"]["isBuiltin"] == false));
+    let (host, mut peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    let mut replies = Vec::new();
+    for id in 1..=2 {
+        encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: encode(&Message::ReplyOk { req: id, value: Reply::Empty }) }, &mut replies);
+    }
+    peer.write_all(&replies).unwrap();
+    let mut session = Session::new(host);
+    let installed = window.user.scan().unwrap();
+    let ids = installed.iter().map(|extension| extension.id.clone()).collect();
+    assert_eq!(window.run(&mut session, Job::Delta(installed, Vec::new())).unwrap().len(), 3);
+    window.user.allowed.set(Some(&json!({"port":false})));
+    assert!(window.run(&mut session, Job::Delta(Vec::new(), ids)).unwrap().is_empty());
+    std::fs::remove_file(&window.user.extensions_file).unwrap();
+    let rescanned = window.user.scan().unwrap();
+    assert_eq!(rescanned.len(), 3);
+    assert!(rescanned.iter().all(|extension| extension.description["isUserBuiltin"] == false));
+    assert!(window.run(&mut session, Job::Delta(rescanned, Vec::new())).unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_policy_does_not_wait_for_install_disk_io() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("blocked-io");
+    let user = &fixture.extensions;
+    user.write_profile(&user.extensions_file, &[]).unwrap();
+    let vsix = fixture.vsix("1.0.0", "^1.80.0");
+    // Hold the install inside the removal-list read until the policy writer has completed.
+    let pipe = user.folder.join(".obsolete");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    std::thread::scope(|scope| {
+        let install = scope.spawn(|| user.install_vsix(&vsix));
+        let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        let (done, changed) = mpsc::channel();
+        scope.spawn(move || {
+            user.allowed.set(Some(&json!({"port": false})));
+            done.send(()).unwrap();
+        });
+        let result = changed.recv_timeout(Duration::from_secs(5));
+        drop(writer);
+        result.expect("policy change blocked on the install");
+        assert!(install.join().unwrap().is_err());
+    });
+    assert!(user.scan().unwrap().is_empty());
+    assert!(!user.folder.join("port.sample-1.0.0").exists());
 }

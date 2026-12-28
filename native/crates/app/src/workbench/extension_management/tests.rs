@@ -506,6 +506,39 @@ fn set_allowed(workbench: &mut Workbench, value: serde_json::Value, cx: &mut gpu
 }
 
 #[gpui::test]
+fn allowed_changes_disable_user_packages_regardless_of_manifest_flags(cx: &mut TestAppContext) {
+    use crate::extension_enablement::EnablementState;
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-package-flags", &[], cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    let ids = ["p.builtin", "p.dev", "p.plain"];
+    for name in ["builtin", "dev", "plain"] {
+        let mut manifest = json!({"name":name,"publisher":"p","version":"1.0.0","engines":{"vscode":"*"}});
+        if name == "builtin" {
+            manifest["__metadata"] = json!({"isBuiltin":true});
+        } else if name == "dev" {
+            manifest["isUnderDevelopment"] = json!(true);
+        }
+        let path = fixture.dir.join(format!("{name}.vsix"));
+        std::fs::write(&path, exthost::zip::write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+        user.install_vsix(&path).unwrap();
+    }
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        let running = user.scan().unwrap();
+        workbench.set_installed_extensions(Vec::new(), user, Vec::new(), cx);
+        workbench.extensions = running;
+        set_allowed(workbench, json!({"p":false}), cx);
+        for id in ids {
+            assert_eq!(workbench.find_extension(id).unwrap().enablement, EnablementState::DisabledByAllowlist);
+        }
+    });
+    cx.run_until_parked();
+    let mut removed: Vec<_> = sent_deltas(&fixture.messages).into_iter().flat_map(|(_, removed)| removed).collect();
+    removed.sort();
+    assert_eq!(removed, ids);
+}
+
+#[gpui::test]
 fn allowed_changes_respect_restricted_mode(cx: &mut TestAppContext) {
     use crate::workspace_trust::{Startup, WorkspaceTrust};
     let (fixture, workbench, cx) = workbench_on_gallery("allowed-restricted", &[], cx);

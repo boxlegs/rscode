@@ -99,11 +99,6 @@ pub(crate) struct List {
 pub struct AllowedExtensions(Arc<RwLock<Arc<List>>>);
 
 impl AllowedExtensions {
-    pub(crate) fn commit_checked<T>(&self, commit: impl FnOnce(&List) -> T) -> T {
-        let list = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        commit(&list)
-    }
-
     pub fn vsix(&self, id: &str, manifest: &Value) -> Result<(), NotAllowed> {
         self.list().vsix(id, manifest)
     }
@@ -117,11 +112,12 @@ impl AllowedExtensions {
 
     /// `onDidChangeConfiguration`: the setting's new value, for every clone.
     pub fn set(&self, value: Option<&Value>) {
-        let mut list = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        *list = Arc::new(List { entries: entries(value), publisher_orgs: list.publisher_orgs.clone() });
+        let next = Arc::new(List { entries: entries(value), publisher_orgs: self.list().publisher_orgs.clone() });
+        let previous = std::mem::replace(&mut *self.0.write().unwrap_or_else(PoisonError::into_inner), next);
+        drop(previous);
     }
 
-    fn list(&self) -> Arc<List> {
+    pub(crate) fn list(&self) -> Arc<List> {
         self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 

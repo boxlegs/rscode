@@ -42,6 +42,61 @@ pub struct UserExtensions {
 
 const EXPIRED_WAIVER: &str = "The allowed list changed. Confirm publisher trust and try again.";
 
+#[derive(Debug)]
+struct ProfileRollback {
+    file: PathBuf,
+    previous: Option<Vec<u8>>,
+    removed: Map<String, Value>,
+    extracted: Option<PathBuf>,
+    backup: Option<PathBuf>,
+}
+
+impl ProfileRollback {
+    fn restore(self, user: &UserExtensions) -> anyhow::Result<()> {
+        match self.previous {
+            Some(bytes) => std::fs::write(&self.file, bytes)?,
+            None if self.file.exists() => std::fs::remove_file(&self.file)?,
+            None => {}
+        }
+        user.write_removed(&self.removed)?;
+        if let Some(location) = self.extracted {
+            if self.backup.is_some() || !user.locations_in_profiles().contains(&location) {
+                delete_folder(&location)?;
+            }
+            if let Some(backup) = self.backup {
+                std::fs::rename(backup, location)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct PendingInstall {
+    extension: ScannedExtension,
+    rollback: ProfileRollback,
+    waiver: Option<GalleryExtension>,
+}
+
+impl PendingInstall {
+    fn finish(self) -> ScannedExtension {
+        if let Some(backup) = self.rollback.backup {
+            // A leftover hidden backup is safe for startup cleanup.
+            let _ = std::fs::remove_dir_all(backup);
+        }
+        self.extension
+    }
+
+    fn check_admission(&self, user: &UserExtensions) -> anyhow::Result<()> {
+        let policy = user.allowed.list();
+        if let Some(gallery) = &self.waiver {
+            anyhow::ensure!(policy.waives_publisher_consent(gallery), EXPIRED_WAIVER);
+        }
+        anyhow::ensure!(self.extension.description["isBuiltin"] == true || policy.local(&self.extension).is_ok(), "The installed version is no longer allowed.");
+        Ok(())
+    }
+}
+
 impl UserExtensions {
     /// The default profile's extensions in `folder`, with no other profiles.
     pub fn new(folder: PathBuf, product_version: &str) -> UserExtensions {
@@ -91,6 +146,10 @@ impl UserExtensions {
     /// `install(vsix)`: checks the engine, extracts into `<publisher>.<name>-<version>` and adds it to the profile,
     /// replacing other versions. Returns the installed extension as the host gets it.
     pub fn install_vsix(&self, vsix: &Path) -> anyhow::Result<ScannedExtension> {
+        self.prepare_vsix(vsix).map(PendingInstall::finish)
+    }
+
+    fn prepare_vsix(&self, vsix: &Path) -> anyhow::Result<PendingInstall> {
         let (archive, manifest) = read_vsix(vsix)?;
         self.install(&manifest, None, false, |temp| archive.extract("extension", temp))
     }
@@ -98,6 +157,10 @@ impl UserExtensions {
     /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,
     /// without that editor's `__metadata`.
     pub fn install_folder(&self, folder: &Path) -> anyhow::Result<ScannedExtension> {
+        self.prepare_folder(folder).map(PendingInstall::finish)
+    }
+
+    fn prepare_folder(&self, folder: &Path) -> anyhow::Result<PendingInstall> {
         let manifest_file = folder.join("package.json");
         let mut manifest: Value = serde_json::from_slice(&std::fs::read(&manifest_file).with_context(|| format!("reading {}", manifest_file.display()))?)?;
         manifest.as_object_mut().context("package.json is not an object")?.remove("__metadata");
@@ -110,10 +173,10 @@ impl UserExtensions {
     /// `InstallGalleryExtensionTask`: the downloaded package of `gallery` (a VSIX, or a Zed package), which must be the
     /// extension and version it names. The same version already installed only gets the store's metadata.
     pub fn install_gallery(&self, package: &Path, gallery: &GalleryExtension) -> anyhow::Result<ScannedExtension> {
-        self.install_gallery_with_consent(package, gallery, false)
+        self.install_gallery_with_consent(package, gallery, false).map(PendingInstall::finish)
     }
 
-    fn install_gallery_with_consent(&self, package: &Path, gallery: &GalleryExtension, waived_by_list: bool) -> anyhow::Result<ScannedExtension> {
+    fn install_gallery_with_consent(&self, package: &Path, gallery: &GalleryExtension, waived_by_list: bool) -> anyhow::Result<PendingInstall> {
         anyhow::ensure!(!waived_by_list || self.allowed.waives_publisher_consent(gallery), EXPIRED_WAIVER);
         match gallery.store_kind {
             StoreKind::Static => {
@@ -150,7 +213,7 @@ impl UserExtensions {
     }
 
     /// `fill` writes the extension's files into the temporary folder that becomes its location.
-    fn install(&self, manifest: &Value, gallery: Option<&GalleryExtension>, waived_by_list: bool, fill: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<ScannedExtension> {
+    fn install(&self, manifest: &Value, gallery: Option<&GalleryExtension>, waived_by_list: bool, fill: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<PendingInstall> {
         crate::scan::validate_wasm_entry(manifest)?;
         crate::stores::static_registry::check_engine(manifest, &self.product_version)?;
         let id = gallery_extension_id(manifest);
@@ -164,13 +227,18 @@ impl UserExtensions {
         // this is where `extensions.allowed` cannot be passed by. extensionManagementService.ts `install(vsix)` asks
         // about the id and version; a store's package is asked about as `isValidVersion` asks, with its pre-release
         // flag and platform.
-        let asked = match gallery {
-            Some(gallery) => self.allowed.gallery(gallery),
-            None => self.allowed.vsix(&id, &manifest),
+        let check_policy = || -> anyhow::Result<()> {
+            let policy = self.allowed.list();
+            if let Some(gallery) = gallery {
+                anyhow::ensure!(!waived_by_list || policy.waives_publisher_consent(gallery), EXPIRED_WAIVER);
+            }
+            match gallery {
+                Some(gallery) => policy.gallery(gallery),
+                None => policy.vsix(&id, manifest),
+            }.map_err(crate::stores::vscode::InstallError::NotAllowed)?;
+            Ok(())
         };
-        if let Err(reason) = asked {
-            bail!(crate::stores::vscode::InstallError::NotAllowed(reason));
-        }
+        check_policy()?;
         if manifest["engines"].get("rscode").is_some() {
             validate_extension_manifest(&self.product_version, None, manifest, false).map_err(anyhow::Error::msg)?;
         }
@@ -199,8 +267,9 @@ impl UserExtensions {
         let application_scoped = is_language_pack(manifest) || existing.is_some_and(|existing| is_application_scoped(existing) || existing["metadata"]["isBuiltin"] == true);
 
         let mut metadata = Map::new();
+        metadata.insert("isBuiltin".into(), json!(existing.is_some_and(|entry| entry["metadata"]["isBuiltin"] == true)));
         if let Some(existing) = existing {
-            for key in ["isApplicationScoped", "isMachineScoped", "isBuiltin", "pinned"] {
+            for key in ["isApplicationScoped", "isMachineScoped", "pinned"] {
                 metadata.insert(key.into(), json!(existing["metadata"][key] == true));
             }
         }
@@ -251,31 +320,55 @@ impl UserExtensions {
                 !(was_removed && !zed && !registry || installed) || !is_extension_folder(&location)
             }
         };
+        let file = if application_scoped { &default_file } else { &self.extensions_file };
         let staged = extract.then(|| self.extract(fill)).transpose()?;
-        let result = self.allowed.commit_checked(|policy| {
-            if let Some(gallery) = gallery {
-                anyhow::ensure!(!waived_by_list || policy.waives_publisher_consent(gallery), EXPIRED_WAIVER);
-            }
-            match gallery {
-                Some(gallery) => policy.gallery(gallery),
-                None => policy.vsix(&id, manifest),
-            }.map_err(crate::stores::vscode::InstallError::NotAllowed)?;
-            self.unset_for_removal(&key)?;
+        let mut backup = None;
+        let result = (|| -> anyhow::Result<_> {
+            check_policy()?;
+            let previous = match std::fs::read(file) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let removed = self.removed()?;
             if let Some(temp) = &staged {
                 if location.exists() {
-                    delete_folder(&location).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
+                    let saved = self.folder.join(format!(".{}{}", unique_suffix(), DELETED_FOLDER_POSTFIX));
+                    std::fs::rename(&location, &saved).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
+                    backup = Some(saved);
                 }
                 std::fs::rename(temp, &location)?;
             }
-            let file = if application_scoped { &default_file } else { &self.extensions_file };
+            Ok(ProfileRollback { file: file.clone(), previous, removed, extracted: staged.as_ref().map(|_| location.clone()), backup: backup.take() })
+        })();
+        let rollback = match result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                if let Some(temp) = staged {
+                    let _ = std::fs::remove_dir_all(temp);
+                }
+                if let Some(saved) = backup {
+                    std::fs::rename(saved, &location)?;
+                }
+                return Err(error);
+            }
+        };
+        let commit = || -> anyhow::Result<_> {
             let metadata = Value::Object(metadata);
-            self.add_to_profile(file, &id, version, &location, metadata.clone())?;
-            self.scan_valid(&location, &metadata)
-        });
-        if result.is_err() && let Some(temp) = staged {
-            let _ = std::fs::remove_dir_all(temp);
+            let extension = self.scan_valid(&location, &metadata)?;
+            self.unset_for_removal(&key)?;
+            check_policy()?;
+            self.add_to_profile(file, &id, version, &location, metadata)?;
+            check_policy()?;
+            Ok(extension)
+        };
+        match commit() {
+            Ok(extension) => Ok(PendingInstall { extension, rollback, waiver: gallery.filter(|_| waived_by_list).cloned() }),
+            Err(error) => {
+                rollback.restore(self)?;
+                Err(error)
+            }
         }
-        result
     }
 
     /// `UninstallExtensionInProfileTask`, then the folder is marked for removal as no profile has it
@@ -406,7 +499,11 @@ impl UserExtensions {
             }
             let Ok(extension) = scan_extension(&child.path(), false) else { continue };
             let version = extension.description["version"].as_str().unwrap_or_default().to_owned();
-            let metadata = extension.description.get("__metadata").cloned().unwrap_or(Value::Null);
+            let mut metadata = extension.description.get("__metadata").cloned().unwrap_or(Value::Null);
+            // Rebuilding a missing profile must not promote package metadata to a trusted exemption.
+            if let Some(metadata) = metadata.as_object_mut() {
+                metadata.remove("isBuiltin");
+            }
             entries.push(profile_entry(&extension.id.to_lowercase(), &version, &child.path(), metadata));
         }
         if persist && self.folder.is_dir() {
@@ -475,8 +572,9 @@ impl UserExtensions {
         if let Some(store) = metadata[STORE_KEY].as_str() {
             description[STORE_KEY] = json!(store);
         }
-        description["isBuiltin"] = json!(metadata["isBuiltin"] == true);
-        description["isUserBuiltin"] = json!(metadata["isBuiltin"] == true);
+        description["isBuiltin"] = json!(profile_metadata["isBuiltin"] == true);
+        description["isUnderDevelopment"] = json!(false);
+        description["isUserBuiltin"] = json!(profile_metadata["isBuiltin"] == true);
         description["isApplicationScoped"] = json!(metadata["isApplicationScoped"] == true);
         if let Some(preview) = metadata["isPreReleaseVersion"].as_bool() {
             description["isPreReleaseVersion"] = json!(preview);
@@ -599,37 +697,33 @@ impl WindowExtensions {
     /// Runs `job` on disk, then `_deltaExtensions`: the configuration extension point, then the host.
     /// Answers the running extensions afterwards; an extension that already activated stays until a restart.
     pub fn run(&mut self, session: &mut Session, job: Job) -> anyhow::Result<Vec<ScannedExtension>> {
-        let installing = matches!(job, Job::InstallVsix(_) | Job::InstallGallery { .. } | Job::InstallFolder(_));
-        let (to_add, to_remove) = match job {
-            Job::InstallVsix(vsix) => {
-                let installed = self.user.install_vsix(&vsix)?;
-                let id = installed.id.clone();
-                (vec![installed], vec![id])
-            }
-            Job::InstallGallery { path, gallery, waived_by_list } => {
-                let installed = self.user.install_gallery_with_consent(&path, &gallery, waived_by_list)?;
-                let id = installed.id.clone();
-                (vec![installed], vec![id])
-            }
-            Job::InstallFolder(folder) => {
-                let installed = self.user.install_folder(&folder)?;
-                let id = installed.id.clone();
-                (vec![installed], vec![id])
-            }
+        let install = match job {
+            Job::InstallVsix(vsix) => self.user.prepare_vsix(&vsix)?,
+            Job::InstallGallery { path, gallery, waived_by_list } => self.user.install_gallery_with_consent(&path, &gallery, waived_by_list)?,
+            Job::InstallFolder(folder) => self.user.prepare_folder(&folder)?,
             Job::Uninstall(id) => {
                 self.user.uninstall(&id)?;
                 let builtin = self.builtins.iter().find(|builtin| builtin.id.eq_ignore_ascii_case(&id)).cloned();
-                (builtin.into_iter().collect(), vec![id])
+                return self.apply_delta(session, builtin.into_iter().collect(), vec![id], None);
             }
-            Job::Delta(to_add, to_remove) => (to_add, to_remove),
+            Job::Delta(mut to_add, to_remove) => {
+                to_add.retain(|extension| extension.description["isBuiltin"] == true || extension.description["isUnderDevelopment"] == true || self.user.allowed.local(extension).is_ok());
+                return self.apply_delta(session, to_add, to_remove, None);
+            }
         };
-        self.apply_delta(session, to_add, to_remove, installing)
+        self.admit(session, install)
     }
 
-    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, to_remove: Vec<String>, installing: bool) -> anyhow::Result<Vec<ScannedExtension>> {
-        // A queued delta or a completed disk install may predate the current policy.
-        to_add.retain(|extension| extension.description["isBuiltin"] == true || extension.description["isUnderDevelopment"] == true || self.user.allowed.local(extension).is_ok());
-        anyhow::ensure!(!installing || !to_add.is_empty(), "The installed version is no longer allowed.");
+    fn admit(&mut self, session: &mut Session, install: PendingInstall) -> anyhow::Result<Vec<ScannedExtension>> {
+        if let Err(error) = install.check_admission(&self.user) {
+            install.rollback.restore(&self.user)?;
+            return Err(error);
+        }
+        self.apply_delta(session, vec![install.extension.clone()], vec![install.extension.id.clone()], Some(install))
+    }
+
+    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, to_remove: Vec<String>, install: Option<PendingInstall>) -> anyhow::Result<Vec<ScannedExtension>> {
+        let admission = install.map(|pending| (pending, self.running.clone()));
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
         let (to_add, mut to_remove) = session.applicable_delta(&to_add, &to_remove);
         let to_add: Vec<ScannedExtension> = to_add.into_iter().cloned().collect();
@@ -639,9 +733,33 @@ impl WindowExtensions {
         let remapped: Vec<usize> = zed_manifest::resolve_language_ids(&mut self.running, &[]).into_iter().filter(|index| *index < kept).collect();
         to_remove.extend(remapped.iter().map(|index| self.running[*index].id.to_lowercase()));
         let to_add: Vec<&ScannedExtension> = remapped.iter().map(|index| &self.running[*index]).chain(&self.running[kept..]).collect();
+        let schema_event = Self::update_configuration(session, &self.running);
+        let accepted = if let Some((pending, previous)) = admission {
+            if let Err(error) = pending.check_admission(&self.user) {
+                self.running = previous;
+                Self::update_configuration(session, &self.running);
+                pending.rollback.restore(&self.user)?;
+                return Err(error);
+            }
+            Some(pending)
+        } else {
+            None
+        };
+        let result = session.delta_extensions(&to_add, &to_remove);
+        if let Some(install) = accepted {
+            install.finish();
+        }
+        result?;
+        if let Some(event) = schema_event {
+            session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
+        }
+        Ok(self.running.clone())
+    }
+
+    fn update_configuration(session: &mut Session, running: &[ScannedExtension]) -> Option<Value> {
         let mut schema_event = None;
         if let Some(configuration) = &session.configuration {
-            let described: Vec<(&str, &Value)> = self.running.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();
+            let described: Vec<(&str, &Value)> = running.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();
             let mut settings = configuration.settings.lock().unwrap();
             let schemas_before = schema_contents(&settings);
             let change = settings.set_registry(Registry::with_extensions(&described));
@@ -652,11 +770,7 @@ impl WindowExtensions {
                 session.notify("ExtHostConfiguration", "$acceptConfigurationChanged", args);
             }
         }
-        session.delta_extensions(&to_add, &to_remove)?;
-        if let Some(event) = schema_event {
-            session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
-        }
-        Ok(self.running.clone())
+        schema_event
     }
 }
 

@@ -622,9 +622,17 @@ impl Stores {
 
     /// `getExtensions` in one store, its answer kept to the ids asked: a store never answers for another's extension.
     fn ask(&self, store: &Store, infos: &[ExtensionInfo], compatible: bool) -> anyhow::Result<Vec<GalleryExtension>> {
-        let extensions = self.client(store).get_extensions(infos, compatible).map_err(|error| anyhow::anyhow!("{}: {error:#}", store.name))?;
+        let client = self.client(store);
+        let extensions = client.get_extensions(infos, compatible).map_err(|error| anyhow::anyhow!("{}: {error:#}", store.name))?;
         // `isValidVersion` with `compatible`: a version the allowed list refuses is no answer, in a store of any kind.
-        Ok(extensions.into_iter().filter(|extension| infos.iter().any(|info| info.id.eq_ignore_ascii_case(&extension.id)) && (!compatible || self.allowed.gallery(extension).is_ok())).collect())
+        Ok(extensions.into_iter().filter_map(|extension| {
+            let info = infos.iter().find(|info| info.id.eq_ignore_ascii_case(&extension.id))?;
+            if !compatible {
+                return Some(extension);
+            }
+            let exact = store.kind != StoreKind::Zed || info.version.is_some();
+            self.allowed_version(&client, extension, exact, info.pre_release).ok()
+        }).collect())
     }
 
     /// `installable_extension` in `store`, else in the first enabled store that has the extension.

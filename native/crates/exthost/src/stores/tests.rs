@@ -549,7 +549,7 @@ fn a_zed_package_installs_and_uninstalls() {
 }
 
 /// A Zed store answers its newest version: with versions named in `extensions.allowed`, the install takes the newest
-/// of those the store has, and an update to a version the list does not name is no update.
+/// of those the store has, as does an update without an exact version.
 #[test]
 fn a_zed_store_installs_the_version_the_allowed_list_names() {
     let (url, _) = serve_zed(vec![zed_row("toml", "1.0.0", &["grammars"], None), zed_row("toml", "1.1.0", &["grammars"], None), zed_row("toml", "1.2.0", &["grammars"], None)], Vec::new());
@@ -559,7 +559,15 @@ fn a_zed_store_installs_the_version_the_allowed_list_names() {
     assert!(stores.installable_extension("zed.toml", Some("1.2.0"), false, None).is_err());
     let offered: Vec<String> = stores.get_all_compatible_versions("zed.toml", None, false, None).unwrap().into_iter().map(|version| version.version).collect();
     assert_eq!(offered, ["1.1.0", "1.0.0"], "Install Specific Version offers what the list allows");
-    assert!(stores.updates(&[update_query(&installed("zed.toml", Some("zed-local")))]).unwrap().is_empty());
+    list.set(Some(&json!({"zed.toml": ["1.0.0", "1.1.0"]})));
+    let mut local = installed("zed.toml", Some("zed-local"));
+    Arc::make_mut(&mut local.description)["version"] = json!("1.0.0");
+    let mut query = update_query(&local);
+    let updates = stores.updates(&[query.clone()]).unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].version, "1.1.0");
+    query.0.version = Some("1.2.0".into());
+    assert!(stores.updates(&[query]).unwrap().is_empty());
     // A version listed for one platform does not allow a Zed package, which has none: it is neither offered nor installed.
     list.set(Some(&json!({ "zed.toml": ["1.1.0@linux-x64"] })));
     assert!(stores.get_all_compatible_versions("zed.toml", None, false, None).unwrap().is_empty());
