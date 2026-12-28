@@ -114,10 +114,11 @@ impl Workbench {
     }
 
     /// `checkForTrustedPublishers` of the extensions, `others` the publishers of one extension's pack and dependencies:
-    /// `None` when every publisher is trusted, else the one dialog's answer, true once "Trust Publisher & Install"
-    /// trusted every publisher it names. While extension tests run, DialogService.prompt refuses the dialog.
-    pub(super) fn check_trusted_publishers(&mut self, extensions: &[GalleryExtension], others: Vec<Publisher>, cx: &mut Context<Self>) -> anyhow::Result<Option<oneshot::Receiver<bool>>> {
-        let user_trusted = self.user_trusted_publishers();
+    /// Only an explicit approval returns trust keys. A waiver never becomes durable consent.
+    /// The caller persists each approved key after its package installs successfully.
+    pub(super) fn check_trusted_publishers(&mut self, extensions: &[GalleryExtension], others: Vec<Publisher>, approved: &[String], cx: &mut Context<Self>) -> anyhow::Result<Option<oneshot::Receiver<Option<Vec<String>>>>> {
+        let mut user_trusted = self.user_trusted_publishers();
+        user_trusted.extend_from_slice(approved);
         let product_trusted = crate::product::get("trustedExtensionPublishers");
         let untrusted: Vec<&GalleryExtension> = extensions.iter().filter(|extension| !extension.private && !trusted_by_list(&self.extensions_viewlet.allowed, extension) && !is_publisher_trusted(extension, product_trusted, &user_trusted)).collect();
         if untrusted.is_empty() {
@@ -151,13 +152,10 @@ impl Workbench {
         let (sender, receiver) = oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let button = answer.await.map_or(2, |result| result.button);
-            let trusted = button == 0;
-            let _ = workbench.update(cx, |workbench, cx| match button {
-                0 => workbench.trust_publishers(&publishers.iter().map(|publisher| (publisher.key.clone(), publisher.display_name.clone())).collect::<Vec<_>>()),
-                1 => cx.open_url(LEARN_MORE),
-                _ => {}
-            });
-            let _ = sender.send(trusted);
+            if button == 1 {
+                let _ = workbench.update(cx, |_, cx| cx.open_url(LEARN_MORE));
+            }
+            let _ = sender.send((button == 0).then(|| publishers.into_iter().map(|publisher| publisher.key).collect()));
         })
         .detach();
         Ok(Some(receiver))
@@ -516,7 +514,7 @@ mod tests {
             workbench.skip_dialogs = true;
             workbench
         });
-        let refused = workbench.update(cx, |workbench, cx| workbench.check_trusted_publishers(&[extension("ms-vscode", "ms-vscode", None)], Vec::new(), cx)).unwrap_err();
+        let refused = workbench.update(cx, |workbench, cx| workbench.check_trusted_publishers(&[extension("ms-vscode", "ms-vscode", None)], Vec::new(), &[], cx)).unwrap_err();
         assert_eq!(refused.to_string(), "DialogService: refused to show dialog in tests. Contents: Do you trust the publisher \"ms-vscode\"?");
         workbench.read_with(cx, |workbench, _| assert!(workbench.dialogs.is_empty()));
     }

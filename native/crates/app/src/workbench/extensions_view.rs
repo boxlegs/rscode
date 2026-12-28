@@ -4,7 +4,7 @@
 //! The list rows are drawn in extensions_list_view.rs, the extension editor in extension_editor.rs.
 
 use crate::nls::localize_key;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -314,6 +314,7 @@ pub struct ExtensionsViewlet {
     /// `extensions.allowed` of this window: the list its installs (`user`), its store lookups (`Workbench::stores`)
     /// and its enablement ask.
     pub allowed: AllowedExtensions,
+    disallowed: HashSet<String>,
     /// Downloaded gallery icons by URL; `None` while loading or after a failure.
     pub icons: HashMap<String, Option<Arc<Image>>>,
     /// The focused and the selected row: pane index and row.
@@ -332,6 +333,12 @@ pub struct ExtensionsViewlet {
 }
 
 impl ExtensionsViewlet {
+    pub(crate) fn set_allowed(&mut self, value: Option<&Value>) {
+        self.allowed.set(value);
+        self.disallowed = disallowed_ids(&self.installed, &self.allowed);
+    }
+
+
     pub fn new(cx: &mut Context<Workbench>) -> ExtensionsViewlet {
         ExtensionsViewlet {
             search: InputBox::default(),
@@ -342,6 +349,7 @@ impl ExtensionsViewlet {
             builtins: Vec::new(),
             user: None,
             allowed: crate::extension_enablement::allowed_extensions(),
+            disallowed: HashSet::new(),
             installed: Vec::new(),
             gallery: HashMap::new(),
             installing: Vec::new(),
@@ -398,14 +406,19 @@ pub fn disabled_at_startup(
     allowed: &AllowedExtensions,
 ) -> Vec<String> {
     let enablement = Enablement { profile, workspace, virtual_workspace: virtual_workspace.is_some() };
-    let inputs = enablement_inputs(extensions, disabled_in_env, disable_all_in_env, development, bisect, virtual_workspace, allowed);
+    let inputs = enablement_inputs(extensions, disabled_in_env, disable_all_in_env, development, bisect, virtual_workspace, &disallowed_ids(extensions, allowed));
     (0..inputs.len()).filter(|&index| !enablement.state(&inputs, index).is_enabled()).map(|index| extensions[index].id.clone()).collect()
 }
 
-fn enablement_inputs<'a>(extensions: &'a [ScannedExtension], disabled_in_env: &[String], disable_all: bool, development: &[String], bisect: Option<&BisectState>, virtual_workspace: Option<&Value>, allowed: &AllowedExtensions) -> Vec<EnablementInput<'a>> {
+fn disallowed_ids(extensions: &[ScannedExtension], allowed: &AllowedExtensions) -> HashSet<String> {
+    if !allowed.restricts() {
+        return HashSet::new();
+    }
+    extensions.iter().filter(|extension| extension.description["isBuiltin"] != true && allowed.local(extension).is_err()).map(|extension| extension.id.clone()).collect()
+}
+
+fn enablement_inputs<'a>(extensions: &'a [ScannedExtension], disabled_in_env: &[String], disable_all: bool, development: &[String], bisect: Option<&BisectState>, virtual_workspace: Option<&Value>, disallowed: &HashSet<String>) -> Vec<EnablementInput<'a>> {
     let configured = virtual_workspace.cloned().unwrap_or_default();
-    // Without a list no extension is asked about: the usual case costs one check for all of them.
-    let restricts = allowed.restricts();
     extensions
         .iter()
         .map(|extension| {
@@ -422,7 +435,7 @@ fn enablement_inputs<'a>(extensions: &'a [ScannedExtension], disabled_in_env: &[
                 is_valid: true,
                 // extensionEnablementService.ts asks about `ExtensionType.User` only; abstractExtensionService.ts never
                 // disables the extension under development.
-                disallowed: restricts && !is_builtin && !under_development && allowed.local(extension).is_err(),
+                disallowed: !is_builtin && !under_development && disallowed.contains(&extension.id),
                 virtual_workspace_support: crate::extension_enablement::virtual_workspace_support(id, &extension.description, &configured),
             }
         })
@@ -459,7 +472,8 @@ impl Workbench {
             Err(error) => eprintln!("[extensions] scanning the user extensions: {error:#}"),
         }
         exthost::zed_manifest::resolve_language_ids(&mut installed, &[]);
-        self.extensions_viewlet.installed = installed;
+        viewlet.disallowed = disallowed_ids(&installed, &viewlet.allowed);
+        viewlet.installed = installed;
         self.sync_language_packs();
         scanned
     }
@@ -502,7 +516,7 @@ impl Workbench {
     pub(super) fn local_extensions_where(&self, keep: impl Fn(&ScannedExtension) -> bool) -> Vec<Extension> {
         let viewlet = &self.extensions_viewlet;
         let virtual_workspace = self.virtual_workspace_configuration();
-        let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.allowed);
+        let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.disallowed);
         let mut profile = self.profile_storage.lock().unwrap();
         let mut workspace = self.workspace_storage.lock().unwrap();
         let enablement = Enablement { profile: &mut profile, workspace: self.folder.is_some().then_some(&mut *workspace), virtual_workspace: virtual_workspace.is_some() };
@@ -530,6 +544,7 @@ impl Workbench {
                     state: extension_state,
                     enablement: state,
                     running: running.is_some(),
+                    install_allowed: (true, true),
                     restart_required,
                 }
             })
@@ -547,7 +562,7 @@ impl Workbench {
         let viewlet = &self.extensions_viewlet;
         let Some(index) = viewlet.installed.iter().position(|extension| extension.id.eq_ignore_ascii_case(id)) else { return false };
         let virtual_workspace = self.virtual_workspace_configuration();
-        let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.allowed);
+        let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.disallowed);
         let mut profile = self.profile_storage.lock().unwrap();
         let mut workspace = self.workspace_storage.lock().unwrap();
         let enablement = Enablement { profile: &mut profile, workspace: self.folder.is_some().then_some(&mut *workspace), virtual_workspace: virtual_workspace.is_some() };
@@ -567,7 +582,7 @@ impl Workbench {
             return Extension { gallery: Some(gallery.clone()), ..installed.clone() };
         }
         let state = if self.extensions_viewlet.installing.contains(&lower) { ExtensionState::Installing } else { ExtensionState::Uninstalled };
-        Extension { local: None, gallery: Some(gallery.clone()), state, enablement: EnablementState::EnabledGlobally, running: false, restart_required: false }
+        Extension { local: None, gallery: Some(gallery.clone()), state, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), restart_required: false }
     }
 
     /// The extension the view or the editor shows, by id: installed, else from a gallery result.
@@ -1012,7 +1027,13 @@ impl Workbench {
     /// `WorkspaceRecommendedExtensionsView` and, without installed extensions, `DefaultRecommendedExtensionsView` do.
     fn extensions_pane_updated(&mut self, index: usize, shown: bool, cx: &mut Context<Self>) {
         let has_installed = self.extensions_viewlet.has_installed();
+        let allowed = &self.extensions_viewlet.allowed;
         let pane = &mut self.extensions_viewlet.panes[index];
+        for extension in &mut pane.extensions {
+            if extension.state == ExtensionState::Uninstalled {
+                extension.install_allowed = Self::extension_allowed(allowed, extension);
+            }
+        }
         let count = pane.extensions.len();
         if is_flexible_view(pane.descriptor.id) {
             self.profile_storage.lock().unwrap().set(&format!("{}.size", pane.descriptor.id), count.to_string());
@@ -1329,7 +1350,7 @@ impl Workbench {
     pub(crate) fn set_extension_enablement(&mut self, ids: &[String], state: EnablementState, cx: &mut Context<Self>) -> Outcome {
         let viewlet = &self.extensions_viewlet;
         let virtual_workspace = self.virtual_workspace_configuration();
-        let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.allowed);
+        let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.disallowed);
         let changed: Result<Vec<usize>, String> = {
             let mut profile = self.profile_storage.lock().unwrap();
             let mut workspace = self.workspace_storage.lock().unwrap();
@@ -1369,7 +1390,7 @@ impl Workbench {
     /// extensionsWorkbenchService.ts checks for updates, which the new list may allow or refuse.
     pub(super) fn allowed_extensions_changed(&mut self, cx: &mut Context<Self>) {
         let value = self.settings.lock().unwrap().get_value(Some(exthost::allowed_extensions::SETTING), &Overrides::default());
-        self.extensions_viewlet.allowed.set(value.as_ref());
+        self.extensions_viewlet.set_allowed(value.as_ref());
         // An update found under the old list may be one the new list refuses.
         let allowed = &self.extensions_viewlet.allowed;
         self.extensions_viewlet.gallery.retain(|_, gallery| allowed.gallery(gallery).is_ok());
@@ -1379,16 +1400,46 @@ impl Workbench {
         }
     }
 
+    pub(super) fn permits_workspace_extension(&self) -> impl Fn(&ScannedExtension) -> bool + '_ {
+        let configured = (!self.workspace_trust.is_trusted()).then(|| self.setting("extensions.supportUntrustedWorkspaces"));
+        move |local| configured.as_ref().is_none_or(|value| !crate::workspace_trust::disabled_when_untrusted(local, self.workspace(), value))
+    }
+
     /// Starts what is enabled and not running, stops what runs and is disabled.
     fn apply_enablement(&mut self, cx: &mut Context<Self>) -> Outcome {
         let local = self.local_extensions();
-        let to_add: Vec<ScannedExtension> = local.iter().filter(|extension| extension.enablement.is_enabled() && !extension.running).filter_map(|extension| extension.local.clone()).collect();
+        let to_add: Vec<ScannedExtension> = local.iter().filter(|extension| extension.enablement.is_enabled() && !extension.running).filter_map(|extension| extension.local.clone()).filter(self.permits_workspace_extension()).collect();
         let to_remove: Vec<String> = local.iter().filter(|extension| !extension.enablement.is_enabled() && extension.running).map(|extension| extension.identifier().id).collect();
         self.refresh_extensions_views(cx);
         if to_add.is_empty() && to_remove.is_empty() {
             return Outcome::done();
         }
-        self.run_extension_jobs(vec![Job::Delta(to_add, to_remove)], None, cx, |error| error)
+        let removed = to_remove.clone();
+        let outcome = self.run_extension_jobs(vec![Job::Delta(to_add, to_remove)], None, cx, |error| error);
+        if removed.is_empty() {
+            return outcome;
+        }
+        let Outcome::Pending(reply) = outcome else { return outcome };
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        cx.spawn(async move |workbench, cx| {
+            let Ok(mut result) = reply.await else { return };
+            if result.is_ok() {
+                // Retry only removals the host actually applied. An activated extension stays until restart.
+                let follow_up = workbench.update(cx, |workbench, cx| {
+                    let additions: Vec<_> = workbench.local_extensions().into_iter()
+                        .filter(|extension| !extension.running && extension.enablement.is_enabled())
+                        .filter_map(|extension| extension.local)
+                        .filter(|local| removed.iter().any(|id| id.eq_ignore_ascii_case(&local.id)))
+                        .filter(workbench.permits_workspace_extension()).collect();
+                    if additions.is_empty() { Outcome::done() } else { workbench.run_extension_jobs(vec![Job::Delta(additions, Vec::new())], None, cx, |error| error) }
+                });
+                if let Ok(Outcome::Pending(next)) = follow_up && let Ok(answer) = next.await {
+                    result = answer;
+                }
+            }
+            let _ = sender.send(result);
+        }).detach();
+        Outcome::Pending(receiver)
     }
 
     /// `_onDidUninstallExtension`: the uninstalled extension leaves the enablement lists.

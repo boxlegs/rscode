@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use config::registry::Registry;
 
-use crate::allowed_extensions::{AllowedExtensions, Candidate};
+use crate::allowed_extensions::AllowedExtensions;
 use crate::extension_validator::{is_engine_valid, semver_version, validate_extension_manifest};
 use crate::stores::{GalleryExtension, STORE_KEY, StoreKind, extension_key, is_folder_name};
 use crate::main_thread_configuration::changed_args;
@@ -159,9 +159,7 @@ impl UserExtensions {
         // flag and platform.
         let asked = match gallery {
             Some(gallery) => self.allowed.gallery(gallery),
-            // A VSIX is installed without a target platform, so `AllowedExtensions::local` asks about it as
-            // `TargetPlatform.UNDEFINED` from the next scan on: the same question here, so what installs stays enabled.
-            None => self.allowed.is_allowed(&Candidate { id: &id, version: Some(version), target_platform: Some(crate::stores::UNDEFINED), ..Candidate::default() }),
+            None => self.allowed.vsix(&id, &manifest),
         };
         if let Err(reason) = asked {
             bail!(crate::stores::vscode::InstallError::NotAllowed(reason));
@@ -460,6 +458,9 @@ impl UserExtensions {
         description["isBuiltin"] = json!(metadata["isBuiltin"] == true);
         description["isUserBuiltin"] = json!(metadata["isBuiltin"] == true);
         description["isApplicationScoped"] = json!(metadata["isApplicationScoped"] == true);
+        if let Some(preview) = metadata["isPreReleaseVersion"].as_bool() {
+            description["isPreReleaseVersion"] = json!(preview);
+        }
         description["preRelease"] = json!(metadata["preRelease"] == true);
         Ok(extension)
     }
@@ -601,6 +602,8 @@ impl WindowExtensions {
             }
             Job::Delta(to_add, to_remove) => (to_add, to_remove),
         };
+        // A queued delta or a completed disk install may predate the current policy.
+        to_add.retain(|extension| extension.description["isBuiltin"] == true || extension.description["isUnderDevelopment"] == true || self.user.allowed.local(extension).is_ok());
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
         let (to_add, mut to_remove) = session.applicable_delta(&to_add, &to_remove);
         let to_add: Vec<ScannedExtension> = to_add.into_iter().cloned().collect();

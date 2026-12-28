@@ -65,10 +65,10 @@ fn install_anyway_installs_an_unsigned_extension(cx: &mut TestAppContext) {
     workbench.update(cx, |workbench, _| workbench.settings.lock().unwrap().update_value("extensions.verifySignature", Some(&json!(true)), config::service::Target::User, None, &[]).unwrap());
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("workbench.extensions.action.installUnsigned", vec![json!("a.yaml")], window, cx)));
     cx.run_until_parked();
-    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery_verifying("a.yaml".into(), None, false, None, true, cx)));
+    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery_verifying("a.yaml".into(), None, false, None, true, Vec::new(), cx)));
     cx.run_until_parked();
     assert_eq!(sent_jobs(&fixture.messages), Vec::<String>::new(), "refused prompt and the signed install send nothing");
-    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery_verifying("a.yaml".into(), None, false, None, false, cx)));
+    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery_verifying("a.yaml".into(), None, false, None, false, Vec::new(), cx)));
     cx.run_until_parked();
     assert_eq!(sent_jobs(&fixture.messages), ["a.yaml"]);
 }
@@ -135,7 +135,13 @@ fn a_gallery_install_brings_its_dependencies_and_pack_first(cx: &mut TestAppCont
     let (fixture, workbench, cx) = workbench_on_gallery("gallery-dependencies", entries, cx);
     workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery("a.root".into(), None, false, None, cx)));
     cx.run_until_parked();
-    assert_eq!(sent_jobs(&fixture.messages), ["a.dep", "a.leaf", "a.member", "a.root"]);
+    for expected in ["a.dep", "a.leaf", "a.member", "a.root"] {
+        let (Job::InstallGallery(_, extension), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("gallery job") };
+        assert_eq!(extension.id, expected);
+        assert!(sent_jobs(&fixture.messages).is_empty());
+        reply.send(Ok(Vec::new())).unwrap();
+        cx.run_until_parked();
+    }
 }
 
 /// Starts `workbench` with version 1.0.0 of the gallery extension `a.yaml` installed; the gallery has 2.0.0.
@@ -456,11 +462,6 @@ fn the_allowed_list_follows_the_setting_in_a_running_window(cx: &mut TestAppCont
     let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
     let vsix = write_vsix(&fixture.dir, &[], &[]);
     let installed = user.install_vsix(&vsix).unwrap();
-    let set_allowed = |workbench: &mut Workbench, value: serde_json::Value, cx: &mut gpui::Context<Workbench>| {
-        let before = workbench.model_creation_options();
-        let change = workbench.settings.lock().unwrap().update_value(exthost::allowed_extensions::SETTING, Some(&value), config::service::Target::User, None, &[]).unwrap();
-        workbench.configuration_changed(&change, before, cx);
-    };
     let state = |workbench: &Workbench| workbench.find_extension("a.root").unwrap().enablement;
     workbench.update(cx, |workbench, cx| {
         workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
@@ -484,15 +485,6 @@ fn the_allowed_list_follows_the_setting_in_a_running_window(cx: &mut TestAppCont
         let offered = workbench.stores.installable_extension("b.yaml", None, true, None).unwrap();
         assert!(!offered.is_pre_release_version, "\"stable\" offers the release under a pre-release");
 
-        let extension = |id: &str| crate::extensions_model::Extension { local: None, gallery: Some(GalleryExtension { id: id.into(), has_pre_release_version: true, store: "open-vsx".into(), ..GalleryExtension::default() }), state: crate::extensions_model::ExtensionState::Uninstalled, enablement: EnablementState::EnabledGlobally, running: false, restart_required: false };
-        assert_eq!(workbench.extension_allowed(&extension("a.other")), (false, false));
-        assert_eq!(workbench.extension_allowed(&extension("b.yaml")), (true, false));
-        let buttons = workbench.extension_buttons(&extension("a.other"), false);
-        assert!(buttons[0].command.is_empty() && buttons[0].dropdown.is_empty(), "Install is disabled for an extension the list leaves out");
-        let buttons = workbench.extension_buttons(&extension("b.yaml"), false);
-        assert_eq!(buttons[0].command, "extensions.install");
-        assert!(buttons[0].dropdown.is_empty(), "no pre-release choice where the list allows stable versions only");
-
         drop(workbench.install_from_gallery("c.tool".into(), None, false, None, cx));
     });
     cx.run_until_parked();
@@ -505,4 +497,151 @@ fn the_allowed_list_follows_the_setting_in_a_running_window(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     assert_eq!(sent_deltas(&fixture.messages), [(vec!["a.root".to_owned()], Vec::new())], "the extension the list names again starts");
+}
+
+fn set_allowed(workbench: &mut Workbench, value: serde_json::Value, cx: &mut gpui::Context<Workbench>) {
+    let before = workbench.model_creation_options();
+    let change = workbench.settings.lock().unwrap().update_value(exthost::allowed_extensions::SETTING, Some(&value), config::service::Target::User, None, &[]).unwrap();
+    workbench.configuration_changed(&change, before, cx);
+}
+
+#[gpui::test]
+fn allowed_changes_respect_restricted_mode(cx: &mut TestAppContext) {
+    use crate::workspace_trust::{Startup, WorkspaceTrust};
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-restricted", &[], cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    for (name, supported) in [("restricted", false), ("safe", true)] {
+        let manifest = json!({"name": name, "publisher": "p", "version": "1.0.0", "engines": {"vscode": "^1.80.0"}, "main": "./main.js",
+            "capabilities": {"untrustedWorkspaces": {"supported": supported}}});
+        let vsix = fixture.dir.join(format!("{name}.vsix"));
+        std::fs::write(&vsix, exthost::zip::write_stored(&[("extension/package.json", manifest.to_string().as_bytes()), ("extension/main.js", b"")])).unwrap();
+        user.install_vsix(&vsix).unwrap();
+    }
+    workbench.update(cx, |workbench, cx| {
+        workbench.workspace_trust = WorkspaceTrust::new(Arc::new(Mutex::new(storage::Storage::in_memory())), Startup {
+            enabled: true, workspace: None, empty_window_trusted: false, workspace_storage: &mut workbench.workspace_storage.lock().unwrap(), user_data: &fixture.dir,
+        });
+        assert!(!workbench.workspace_trust.is_trusted());
+        workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        workbench.set_installed_extensions(Vec::new(), user, Vec::new(), cx);
+        set_allowed(workbench, json!({"p": false}), cx);
+        set_allowed(workbench, json!({"p": true}), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(sent_deltas(&fixture.messages), [(vec!["p.safe".to_owned()], Vec::new())]);
+}
+
+#[gpui::test]
+fn reallowed_while_removal_is_pending(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-in-flight", &[], cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    let installed = user.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        workbench.set_installed_extensions(Vec::new(), user, Vec::new(), cx);
+        workbench.extensions = vec![installed.clone()];
+        set_allowed(workbench, json!({"a": false}), cx);
+        set_allowed(workbench, json!("*"), cx);
+    });
+    cx.run_until_parked();
+    let (Job::Delta(add, remove), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("removal") };
+    assert!(add.is_empty());
+    assert_eq!(remove, ["a.root"]);
+    assert!(sent_deltas(&fixture.messages).is_empty());
+    reply.send(Ok(Vec::new())).unwrap();
+    cx.run_until_parked();
+    let (Job::Delta(add, remove), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("addition") };
+    assert_eq!(add.len(), 1);
+    assert_eq!(add[0].id, installed.id);
+    assert!(remove.is_empty());
+    reply.send(Ok(add)).unwrap();
+    cx.run_until_parked();
+    assert!(workbench.read_with(cx, |workbench, _| workbench.find_extension("a.root").unwrap().running));
+    assert!(sent_deltas(&fixture.messages).is_empty());
+}
+
+#[gpui::test]
+fn withdrawn_allowed_waiver_requires_consent_and_failure_saves_no_trust(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-waiver", &[("b.tool", &[], &[])], cx);
+    let package = workbench.update(cx, |workbench, cx| {
+        let package = workbench.stores.installable_extension("b.tool", None, false, None).unwrap();
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"b": true})));
+        assert!(workbench.check_trusted_publishers(std::slice::from_ref(&package), Vec::new(), &[], cx).unwrap().is_none());
+        workbench.extensions_viewlet.set_allowed(Some(&json!("*")));
+        workbench.skip_dialogs = false;
+        package
+    });
+    let key = package.publisher_trust_key();
+    for (button, success) in [(2, false), (0, false), (0, true)] {
+        workbench.update(cx, |workbench, cx| {
+            drop(workbench.dispatch_gallery(vec![package.clone()], vec![fixture.dir.join("tool")], Vec::new(), cx));
+        });
+        cx.run_until_parked();
+        assert!(sent_jobs(&fixture.messages).is_empty(), "wait for renewed consent");
+        workbench.update(cx, |workbench, cx| workbench.close_custom_dialog(button, cx));
+        cx.run_until_parked();
+        assert!(!workbench.read_with(cx, |workbench, _| workbench.user_trusted_publishers().contains(&key)));
+        if button == 2 {
+            assert!(sent_jobs(&fixture.messages).is_empty());
+            continue;
+        }
+        let (_, reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap();
+        reply.send(if success { Ok(Vec::new()) } else { Err("install refused".into()) }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.user_trusted_publishers().contains(&key)), success);
+    }
+}
+
+#[gpui::test]
+fn required_dependency_refused_by_allowed_list_stops_root(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-required", &[("a.root", &["a.dep"], &[]), ("a.dep", &[], &[])], cx);
+    workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery("a.root".into(), None, false, None, cx)));
+    cx.run_until_parked();
+    let (Job::InstallGallery(path, dependency), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("dependency") };
+    assert_eq!(dependency.id, "a.dep");
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    user.allowed.set(Some(&json!({"a.root": true})));
+    let manifest = json!({"name": "dep", "publisher": "a", "version": dependency.version, "engines": {"vscode":"*"}});
+    std::fs::write(&path, exthost::zip::write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+    let error = user.install_gallery(&path, &dependency).unwrap_err().to_string();
+    assert!(error.contains("allowed list"), "{error}");
+    reply.send(Err(error)).unwrap();
+    cx.run_until_parked();
+    assert!(sent_jobs(&fixture.messages).is_empty());
+    assert!(user.scan().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn allowed_changes_refresh_cached_install_buttons(cx: &mut TestAppContext) {
+    let (_fixture, workbench, cx) = workbench_on_gallery("allowed-buttons", &[("a.other", &[], &[]), ("b.yaml", &[], &[])], cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.search_extensions("@id:a.other @id:b.yaml", window, cx));
+    cx.run_until_parked();
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        set_allowed(workbench, json!({"b": "stable"}), cx);
+        let rows = &workbench.extensions_viewlet.panes[0].extensions;
+        let row = |id: &str| rows.iter().find(|item| item.identifier().id == id).unwrap();
+        assert_eq!(row("a.other").install_allowed, (false, false));
+        assert_eq!(row("b.yaml").install_allowed, (true, false));
+        let buttons = workbench.extension_buttons(row("a.other"), false);
+        assert!(buttons[0].command.is_empty() && buttons[0].dropdown.is_empty());
+        let buttons = workbench.extension_buttons(row("b.yaml"), false);
+        assert_eq!(buttons[0].command, "extensions.install");
+        assert!(buttons[0].dropdown.is_empty());
+        set_allowed(workbench, json!("*"), cx);
+        assert!(workbench.extensions_viewlet.panes[0].extensions.iter().all(|row| row.install_allowed == (true, true)));
+    });
+}
+
+#[gpui::test]
+fn disallowed_root_stops_dispatch_before_dependencies(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-root", &[("a.root", &["a.dep"], &[]), ("a.dep", &[], &[])], cx);
+    workbench.update(cx, |workbench, cx| {
+        let selection = ["a.dep", "a.root"].map(|id| workbench.stores.installable_extension(id, None, false, None).unwrap());
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"a.dep": true})));
+        drop(workbench.dispatch_gallery(selection.into(), vec![fixture.dir.join("dep"), fixture.dir.join("root")], Vec::new(), cx));
+    });
+    cx.run_until_parked();
+    assert!(sent_jobs(&fixture.messages).is_empty());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| item.message.raw.contains("allowed list"))));
 }

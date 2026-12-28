@@ -90,7 +90,7 @@ fn verify_signature(settings: &serde_json::Value) -> bool {
 /// reads as the same setting.
 fn allowed_extensions(settings: &serde_json::Value, policy: &config::model::ConfigurationModel) -> Option<serde_json::Value> {
     let key = exthost::allowed_extensions::SETTING;
-    policy.get_value(Some(key)).or_else(|| settings.get(key).or_else(|| key.split('.').try_fold(settings, |value, part| value.get(part))).cloned())
+    policy.get_value(Some(key)).or_else(|| config::model::parse_raw(settings.as_object()?.clone(), None, &Default::default()).0.get_value(Some(key)))
 }
 
 /// The stores of the default profile's settings, the setting's default and the policies, as cliProcessMain.ts reads
@@ -178,7 +178,7 @@ impl Installer<'_> {
             return Ok(());
         }
         // A VSIX the allowed list refuses brings nothing along: asked before its dependencies install.
-        if let Err(reason) = self.user.allowed.is_allowed(&exthost::allowed_extensions::Candidate { id: &id, version: Some(new_version), target_platform: Some(exthost::stores::UNDEFINED), ..Default::default() }) {
+        if let Err(reason) = self.user.allowed.vsix(&id, &manifest) {
             bail!(exthost::stores::vscode::InstallError::NotAllowed(reason));
         }
         let dependencies = string_list(&manifest["extensionDependencies"]);

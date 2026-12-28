@@ -454,8 +454,7 @@ impl Workbench {
 
     /// `allowedExtensionsService.isAllowed({ id, publisherDisplayName })` and the same with `prerelease: true`: whether
     /// `extensions.allowed` lets some version of the extension install, and a pre-release of it.
-    pub(super) fn extension_allowed(&self, extension: &Extension) -> (bool, bool) {
-        let allowed = &self.extensions_viewlet.allowed;
+    pub(super) fn extension_allowed(allowed: &exthost::allowed_extensions::AllowedExtensions, extension: &Extension) -> (bool, bool) {
         if !allowed.restricts() {
             return (true, true);
         }
@@ -474,7 +473,7 @@ impl Workbench {
             ExtensionState::Uninstalled => {
                 // `InstallAction`: Install shows disabled while `canInstall` refuses, and without the pre-release choice
                 // when `extensions.allowed` refuses pre-releases.
-                let (allowed, pre_release_allowed) = self.extension_allowed(extension);
+                let (allowed, pre_release_allowed) = extension.install_allowed;
                 let has_pre_release = pre_release_allowed && extension.gallery.as_ref().is_some_and(|gallery| gallery.has_pre_release_version);
                 let mut install = install_dropdown(id, has_pre_release, extension.store());
                 if !allowed {
@@ -616,7 +615,7 @@ impl Workbench {
         context.insert("isBuiltinExtension".into(), json!(extension.is_builtin()));
         context.insert("isGalleryExtension".into(), json!(extension.store().is_some() || extension.identifier().uuid.is_some()));
         // `allowedExtensionsService.isAllowed({ id, publisherDisplayName })`, and the same of a pre-release.
-        let (allowed, pre_release_allowed) = self.extension_allowed(extension);
+        let (allowed, pre_release_allowed) = Self::extension_allowed(&self.extensions_viewlet.allowed, extension);
         context.insert("isExtensionAllowed".into(), json!(allowed));
         context.insert("isPreReleaseExtensionAllowed".into(), json!(pre_release_allowed));
         // The port has no malicious nor deprecated list.
@@ -683,7 +682,7 @@ impl Workbench {
             ]);
             // `ToggleAutoUpdateForExtensionAction` and `InstallAnotherVersionAction` `update()`: disabled for an extension
             // `extensions.allowed` leaves out.
-            let (allowed, _) = self.extension_allowed(extension);
+            let (allowed, _) = Self::extension_allowed(&self.extensions_viewlet.allowed, extension);
             if !extension.is_builtin() {
                 let checked = self.is_auto_update_enabled_for(extension);
                 let enabled = extension.local.as_ref().is_none_or(|local| self.extensions_viewlet.allowed.local(local).is_ok());
@@ -692,7 +691,7 @@ impl Workbench {
             let another_version = allowed && !extension.is_builtin() && (extension.store().is_some() || identifier.uuid.is_some());
             install.push(action("workbench.extensions.action.install.anotherVersion", &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install another version"), "Install Specific Version..."), another_version));
             install.push(action("extensions.uninstall", &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#uninstallAction"), "Uninstall"), !extension.is_builtin()));
-        } else if extension.state == ExtensionState::Uninstalled && gallery && self.extension_allowed(extension).0 && !extension.gallery.as_ref().is_some_and(|gallery| needs_install_anyway(&self.stores, gallery)) {
+        } else if extension.state == ExtensionState::Uninstalled && gallery && Self::extension_allowed(&self.extensions_viewlet.allowed, extension).0 && !extension.gallery.as_ref().is_some_and(|gallery| needs_install_anyway(&self.stores, gallery)) {
             install.insert(0, command("extensions.install", &localize_key(Some("vs/workbench/contrib/extensions/browser/extensionsActions#install"), "Install")));
         }
         update.extend(menu(&|group| group == UPDATE_ACTIONS_GROUP));

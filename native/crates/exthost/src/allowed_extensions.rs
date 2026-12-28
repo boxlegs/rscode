@@ -99,6 +99,11 @@ struct List {
 pub struct AllowedExtensions(Arc<RwLock<Arc<List>>>);
 
 impl AllowedExtensions {
+    /// Use the same platform before fetching dependencies, at install and on the next scan.
+    pub fn vsix(&self, id: &str, manifest: &Value) -> Result<(), NotAllowed> {
+        self.is_allowed(&Candidate { id, version: manifest["version"].as_str(), target_platform: Some(manifest["__metadata"]["targetPlatform"].as_str().unwrap_or(UNDEFINED)), ..Default::default() })
+    }
+
     /// The list of the setting's `value` (the policy's when there is one); `publisher_orgs` is product.json
     /// `extensionPublisherOrgs`.
     pub fn new(value: Option<&Value>, publisher_orgs: &[String]) -> AllowedExtensions {
@@ -193,7 +198,7 @@ impl AllowedExtensions {
             id: &extension.id,
             publisher_display_name: description["publisherDisplayName"].as_str(),
             version: Some(description["version"].as_str().unwrap_or_default()),
-            pre_release: description["preRelease"] == true,
+            pre_release: description["isPreReleaseVersion"].as_bool().unwrap_or(description["preRelease"] == true),
             target_platform: Some(description["targetPlatform"].as_str().unwrap_or(UNDEFINED)),
         })
     }

@@ -180,7 +180,7 @@ impl Store {
     fn client(&self, product_version: &str, cache: &static_registry::Cache, allowed: &AllowedExtensions) -> Client {
         match self.kind {
             StoreKind::Static => {
-                Client::Static(static_registry::Registry::new(self, product_version, cache))
+                Client::Static(static_registry::Registry::new(self, product_version, cache, allowed.clone()))
             }
             StoreKind::VsCode => Client::VsCode(Gallery::new(self, product_version).with_allowed(allowed.clone())),
             StoreKind::Zed => Client::Zed(zed::ZedStore { id: self.id.clone(), publisher_authority: self.publisher_authority(), url: self.url.clone(), product_version: product_version.into() }),
@@ -675,11 +675,10 @@ impl Stores {
         let mut last: anyhow::Result<Vec<GalleryVersion>> = Ok(Vec::new());
         for store in self.stores_for(id, store)? {
             let versions = self.client(store).versions(id, uuid, include_pre_release);
-            // A gallery leaves out the versions the allowed list refuses (`Gallery::get_versions`); the other stores
-            // do not know the list, so theirs are asked about here.
+            // Only Zed leaves policy filtering to the caller.
             let versions = match store.kind {
-                StoreKind::VsCode => versions,
-                _ => versions.map(|versions| versions.into_iter().filter(|version| version.target_platforms.iter().any(|platform| self.allowed.is_allowed(&crate::allowed_extensions::Candidate { id, version: Some(&version.version), pre_release: version.is_pre_release_version, target_platform: Some(platform), ..Default::default() }).is_ok())).collect()),
+                StoreKind::VsCode | StoreKind::Static => versions,
+                StoreKind::Zed => versions.map(|versions| versions.into_iter().filter(|version| version.target_platforms.iter().any(|platform| self.allowed.is_allowed(&crate::allowed_extensions::Candidate { id, version: Some(&version.version), pre_release: version.is_pre_release_version, target_platform: Some(platform), ..Default::default() }).is_ok())).collect()),
             };
             match versions {
                 Ok(versions) if versions.is_empty() && last.is_err() => {}

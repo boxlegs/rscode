@@ -318,6 +318,7 @@ pub(super) fn probe(url: &str, _product_version: &str, public_key: &str) -> Resu
 }
 
 pub(super) struct Registry {
+    allowed: crate::allowed_extensions::AllowedExtensions,
     store: Store,
     build: Option<[u64; 4]>,
     cache: Cache,
@@ -392,8 +393,8 @@ impl ActiveCache {
 }
 
 impl Registry {
-    pub fn new(store: &Store, product: &str, cache: &Cache) -> Self {
-        Self { store: store.clone(), build: product_version(product), cache: cache.clone() }
+    pub fn new(store: &Store, product: &str, cache: &Cache, allowed: crate::allowed_extensions::AllowedExtensions) -> Self {
+        Self { allowed, store: store.clone(), build: product_version(product), cache: cache.clone() }
     }
 
     fn snapshot(&self, refresh: bool) -> Result<Arc<Snapshot>> {
@@ -416,16 +417,23 @@ impl Registry {
         Ok(snapshot)
     }
 
-    fn compatible(&self, release: &Release, preview: bool) -> bool {
+    fn compatible(&self, entry: &Entry, release: &Release, preview: bool) -> bool {
         release.package_type == "vsix"
             && (preview || !release.pre_release)
             && matches!(release.target_platform.as_str(), UNIVERSAL | CURRENT_TARGET_PLATFORM)
             && self.build.is_some_and(|build| build >= release.minimum)
             && matches!(release.runtime.as_deref(), None | Some("javascript" | "wasm"))
+            && self.allowed.is_allowed(&crate::allowed_extensions::Candidate {
+                id: &entry.id,
+                publisher_display_name: entry.id.split_once('.').map(|(publisher, _)| publisher),
+                version: Some(&release.version),
+                pre_release: release.pre_release,
+                target_platform: Some(release.platform()),
+            }).is_ok()
     }
 
     fn select<'a>(&self, entry: &'a Entry, exact: Option<&str>, preview: bool) -> Option<&'a Release> {
-        entry.versions.iter().find(|r| self.compatible(r, preview || exact.is_some()) && exact.is_none_or(|v| v == r.version))
+        entry.versions.iter().find(|r| self.compatible(entry, r, preview || exact.is_some()) && exact.is_none_or(|v| v == r.version))
     }
 
     fn row(&self, snapshot: &Snapshot, entry: &Entry, release: &Release) -> GalleryExtension {
@@ -446,7 +454,7 @@ impl Registry {
             target_platform: release.platform(),
             all_target_platforms: vec![release.platform()],
             is_pre_release_version: release.pre_release,
-            has_pre_release_version: entry.versions.iter().any(|r| r.pre_release && self.compatible(r, true)),
+            has_pre_release_version: entry.versions.iter().any(|r| r.pre_release && self.compatible(entry, r, true)),
             engine: release.engines.rscode.clone(),
             dependencies: release.dependencies.clone(),
             extension_pack: release.extension_pack.clone(),
@@ -528,7 +536,7 @@ impl Registry {
         let snapshot = self.snapshot(true)?;
         let mut versions: Vec<GalleryVersion> = Vec::new();
         if let Some(entry) = snapshot.catalog.entry(id) {
-            for release in entry.versions.iter().filter(|r| self.compatible(r, preview)) {
+            for release in entry.versions.iter().filter(|r| self.compatible(entry, r, preview)) {
                 if let Some(version) = versions.last_mut().filter(|v| v.version == release.version) {
                     version.target_platforms.push(release.platform());
                 } else {

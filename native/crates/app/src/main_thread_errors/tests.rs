@@ -212,7 +212,7 @@ fn a_dependency_the_allowed_list_disables_is_not_blamed_on_restricted_mode(cx: &
         workbench.workspace_trust = crate::workspace_trust::WorkspaceTrust::new(Arc::new(Mutex::new(storage::Storage::in_memory())), startup);
         workbench.extensions.push(ScannedExtension { id: "pub.ext".into(), location: "/x".into(), description: json!({ "name": "ext", "displayName": "My Ext" }).into() });
         workbench.extensions_viewlet.installed.push(ScannedExtension { id: "pub.dep".into(), location: "/dep".into(), description: json!({ "name": "dep", "displayName": "The Dep", "main": "./dep.js" }).into() });
-        workbench.extensions_viewlet.allowed.set(Some(&json!({ "other": true })));
+        workbench.extensions_viewlet.set_allowed(Some(&json!({ "other": true })));
     });
     let failed = json!([{ "value": "pub.ext" }, { "$isError": true, "message": "missing" }, { "dependency": "pub.dep" }]);
     observe(&workbench, cx, "MainThreadExtensionService", "$onExtensionActivationError", failed);

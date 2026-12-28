@@ -32,6 +32,8 @@ pub struct Extension {
     pub running: bool,
     /// `runtimeState`: installed, removed or changed while the host runs an older copy, so a restart applies it.
     pub restart_required: bool,
+    /// Install and pre-release availability, computed when a pane or editor receives its model.
+    pub install_allowed: (bool, bool),
 }
 
 impl Extension {

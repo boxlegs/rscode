@@ -266,3 +266,50 @@ fn skips_an_invalid_extension() {
     std::fs::write(folder.join("package.json"), r#"{"name":"bad","publisher":"port","version":"1.0.0","engines":{"vscode":"^9.0.0"},"main":"x"}"#).unwrap();
     assert!(fixture.extensions.scan().unwrap().is_empty());
 }
+
+#[test]
+fn stable_artifact_is_allowed_after_a_pre_release() {
+    let fixture = Fixture::new("stable-after-preview");
+    for (version, preview) in [("1.0.0", true), ("1.1.0", false)] {
+        let gallery = GalleryExtension { id: "port.sample".into(), version: version.into(), target_platform: "universal", is_pre_release_version: preview, ..Default::default() };
+        fixture.extensions.install_gallery(&fixture.vsix(version, "^1.80.0"), &gallery).unwrap();
+    }
+    fixture.extensions.allowed.set(Some(&json!({"port.sample": "stable"})));
+    let local = fixture.extensions.scan().unwrap().pop().unwrap();
+    assert_eq!(local.description["preRelease"], true);
+    assert_eq!(local.description["isPreReleaseVersion"], false);
+    assert!(fixture.extensions.allowed.local(&local).is_ok());
+}
+
+#[test]
+fn queued_delta_obeys_the_current_allowed_list() {
+    use std::io::Write;
+    use crate::frame::{Frame, FrameType, encode_frame};
+    use crate::rpc::{Message, Reply, encode};
+    let fixture = Fixture::new("queued-delta");
+    let extension = |id: &str, flag: &str| ScannedExtension {
+        id: id.into(), location: fixture.root.join(id), description: json!({"identifier": {"value": id}, "version": "1.0.0", (flag): true}).into(),
+    };
+    let job = Job::Delta(vec![extension("p.user", "user"), extension("p.builtin", "isBuiltin"), extension("p.dev", "isUnderDevelopment")], Vec::new());
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    window.user.allowed.set(Some(&json!({"p": false})));
+    let (host, mut peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    let mut reply = Vec::new();
+    encode_frame(&Frame { kind: FrameType::Regular, id: 1, ack: 0, data: encode(&Message::ReplyOk { req: 1, value: Reply::Empty }) }, &mut reply);
+    peer.write_all(&reply).unwrap();
+    let running = window.run(&mut Session::new(host), job).unwrap();
+    assert_eq!(running.iter().map(|extension| extension.id.as_str()).collect::<Vec<_>>(), ["p.builtin", "p.dev"]);
+}
+
+#[test]
+fn allowed_vsix_uses_its_declared_target_platform() {
+    let fixture = Fixture::new("allowed-platform");
+    let vsix = fixture.root.join("target.vsix");
+    let manifest = json!({"name":"sample","publisher":"port","version":"1.0.0","engines":{"vscode":"*"},"__metadata":{"targetPlatform":"linux-x64"}});
+    std::fs::write(&vsix, write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+    fixture.extensions.allowed.set(Some(&json!({"port.sample":["1.0.0@linux-x64"]})));
+    fixture.extensions.install_vsix(&vsix).unwrap();
+    let local = fixture.extensions.scan().unwrap().pop().unwrap();
+    assert_eq!(local.description["targetPlatform"], "linux-x64");
+    assert!(fixture.extensions.allowed.local(&local).is_ok());
+}
