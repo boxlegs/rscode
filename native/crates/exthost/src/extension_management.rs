@@ -205,6 +205,7 @@ impl UserExtensions {
         let location = self.folder.join(&key);
         match gallery {
             None => {
+                metadata.insert("isPreReleaseVersion".into(), json!(false));
                 // Installing a VSIX always replaces the folder of the same version, installed or marked as removed.
                 self.unset_for_removal(&key)?;
                 if location.exists() {
@@ -560,7 +561,7 @@ impl UserExtensions {
 #[derive(Debug)]
 pub enum Job {
     InstallVsix(PathBuf),
-    InstallGallery(PathBuf, Box<GalleryExtension>),
+    InstallGallery { path: PathBuf, gallery: Box<GalleryExtension>, waived_by_list: bool },
     InstallFolder(PathBuf),
     Uninstall(String),
     /// An enablement change: the extensions to start and the ids to stop, nothing on disk.
@@ -585,8 +586,12 @@ impl WindowExtensions {
                 let id = installed.id.clone();
                 (vec![installed], vec![id])
             }
-            Job::InstallGallery(vsix, gallery) => {
-                let installed = self.user.install_gallery(&vsix, &gallery)?;
+            Job::InstallGallery { path, gallery, waived_by_list } => {
+                let has_consent = || !waived_by_list || self.user.allowed.waives_publisher_consent(&gallery);
+                let expired = "The allowed list changed. Confirm publisher trust and try again.";
+                anyhow::ensure!(has_consent(), expired);
+                let installed = self.user.install_gallery(&path, &gallery)?;
+                anyhow::ensure!(has_consent(), expired);
                 let id = installed.id.clone();
                 (vec![installed], vec![id])
             }

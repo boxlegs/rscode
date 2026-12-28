@@ -278,12 +278,16 @@ impl Workbench {
             header = header.children(self.install_count_small(&extension)).children(self.rating_small(&extension));
         }
         header = header.children(self.activation_time(&extension));
-        let description = match extension.gallery.as_ref().filter(|gallery| !gallery.localized_languages.is_empty()) {
-            Some(gallery) => gallery.localized_languages.iter().map(|name| capitalize(name)).collect::<Vec<_>>().join(", "),
-            None => extension.description().to_owned(),
-        };
+        let description = extension.not_allowed_reason.clone().unwrap_or_else(|| {
+            match extension.gallery.as_ref().filter(|gallery| !gallery.localized_languages.is_empty()) {
+                Some(gallery) => gallery.localized_languages.iter().map(|name| capitalize(name)).collect::<Vec<_>>().join(", ").into(),
+                None => extension.description().to_owned().into(),
+            }
+        });
         // extension.css: the description's `line-height: normal` is 15px at 13px, and the footer's 24px height leaves out its 2px padding (content-box).
         let description = div().pr(px(8.)).line_height(px(15.)).overflow_hidden().whitespace_nowrap().text_ellipsis().when_some(description_color, |text, color| text.text_color(color)).child(description);
+        #[cfg(test)]
+        let description = description.when(extension.not_allowed_reason.is_some(), |row| row.debug_selector(|| "extension-row-policy".into()));
         let publisher = div()
             .flex_1()
             .min_w_0()
@@ -462,6 +466,21 @@ impl Workbench {
         let publisher_display_name = extension.publisher_display_name();
         let asked = exthost::allowed_extensions::Candidate { id: &id, publisher_display_name: Some(publisher_display_name), ..Default::default() };
         (allowed.is_allowed(&asked).is_ok(), allowed.is_allowed(&exthost::allowed_extensions::Candidate { pre_release: true, ..asked }).is_ok())
+    }
+
+    /// ExtensionStatusAction uses a settings link. Both plain-text surfaces share its localized label.
+    pub(super) fn not_allowed_reason(allowed: &exthost::allowed_extensions::AllowedExtensions, extension: &Extension) -> Option<gpui::SharedString> {
+        if !allowed.restricts() {
+            return None;
+        }
+        let reason = match &extension.local {
+            Some(local) if extension.enablement == EnablementState::DisabledByAllowlist => allowed.local(local).err()?,
+            Some(_) => return None,
+            None => allowed.extension(&extension.identifier().id, Some(extension.publisher_display_name())).err()?,
+        };
+        let message = super::extension_management::allowed_message(&reason, extension.local.is_some());
+        let markdown = crate::markdown::MarkdownString { value: &message, is_trusted: &Value::Null, support_theme_icons: false, support_html: false };
+        Some(crate::markdown::plain_text(&crate::markdown::parse(&markdown)).into())
     }
 
     /// The label buttons an extension shows in its current state, primary first.

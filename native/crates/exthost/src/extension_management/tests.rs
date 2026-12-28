@@ -313,3 +313,30 @@ fn allowed_vsix_uses_its_declared_target_platform() {
     assert_eq!(local.description["targetPlatform"], "linux-x64");
     assert!(fixture.extensions.allowed.local(&local).is_ok());
 }
+
+#[test]
+fn queued_gallery_waiver_expires_before_install() {
+    let fixture = Fixture::new("expired-waiver");
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    window.user.allowed.set(Some(&json!({"port": true})));
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "1.0.0".into(), target_platform: "universal", ..Default::default() };
+    let job = Job::InstallGallery { path: fixture.vsix("1.0.0", "^1.80.0"), gallery: Box::new(gallery), waived_by_list: true };
+    window.user.allowed.set(Some(&json!("*")));
+    let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    let error = window.run(&mut Session::new(host), job).unwrap_err();
+    assert!(error.to_string().contains("publisher trust"));
+    assert!(window.user.scan().unwrap().is_empty());
+    assert!(window.running.is_empty());
+}
+
+#[test]
+fn allowed_stable_vsix_ignores_embedded_preview_metadata() {
+    let fixture = Fixture::new("stable-vsix");
+    let vsix = fixture.root.join("stable.vsix");
+    let manifest = json!({"name":"sample","publisher":"port","version":"1.0.0","engines":{"vscode":"*"},"__metadata":{"isPreReleaseVersion":true}});
+    std::fs::write(&vsix, write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+    fixture.extensions.allowed.set(Some(&json!({"port.sample":"stable"})));
+    fixture.extensions.install_vsix(&vsix).unwrap();
+    let local = fixture.extensions.scan().unwrap().pop().unwrap();
+    assert!(fixture.extensions.allowed.local(&local).is_ok());
+}

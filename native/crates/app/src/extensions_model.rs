@@ -34,6 +34,7 @@ pub struct Extension {
     pub restart_required: bool,
     /// Install and pre-release availability, computed when a pane or editor receives its model.
     pub install_allowed: (bool, bool),
+    pub not_allowed_reason: Option<gpui::SharedString>,
 }
 
 impl Extension {

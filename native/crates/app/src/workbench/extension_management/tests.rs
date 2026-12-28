@@ -88,7 +88,7 @@ fn sent_jobs(messages: &Receiver<HostMessage>) -> Vec<String> {
     let mut jobs = Vec::new();
     for message in messages.try_iter() {
         match message.extensions {
-            Some((Job::InstallGallery(_, extension), _)) => jobs.push(extension.id),
+            Some((Job::InstallGallery { gallery: extension, .. }, _)) => jobs.push(extension.id),
             Some((Job::InstallVsix(_), _)) => jobs.push("vsix".into()),
             _ => {}
         }
@@ -136,7 +136,7 @@ fn a_gallery_install_brings_its_dependencies_and_pack_first(cx: &mut TestAppCont
     workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery("a.root".into(), None, false, None, cx)));
     cx.run_until_parked();
     for expected in ["a.dep", "a.leaf", "a.member", "a.root"] {
-        let (Job::InstallGallery(_, extension), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("gallery job") };
+        let (Job::InstallGallery { gallery: extension, .. }, reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("gallery job") };
         assert_eq!(extension.id, expected);
         assert!(sent_jobs(&fixture.messages).is_empty());
         reply.send(Ok(Vec::new())).unwrap();
@@ -597,7 +597,7 @@ fn required_dependency_refused_by_allowed_list_stops_root(cx: &mut TestAppContex
     let (fixture, workbench, cx) = workbench_on_gallery("allowed-required", &[("a.root", &["a.dep"], &[]), ("a.dep", &[], &[])], cx);
     workbench.update(cx, |workbench, cx| drop(workbench.install_from_gallery("a.root".into(), None, false, None, cx)));
     cx.run_until_parked();
-    let (Job::InstallGallery(path, dependency), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("dependency") };
+    let (Job::InstallGallery { path, gallery: dependency, .. }, reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("dependency") };
     assert_eq!(dependency.id, "a.dep");
     let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
     user.allowed.set(Some(&json!({"a.root": true})));
@@ -621,6 +621,7 @@ fn allowed_changes_refresh_cached_install_buttons(cx: &mut TestAppContext) {
         set_allowed(workbench, json!({"b": "stable"}), cx);
         let rows = &workbench.extensions_viewlet.panes[0].extensions;
         let row = |id: &str| rows.iter().find(|item| item.identifier().id == id).unwrap();
+        assert_eq!(row("a.other").not_allowed_reason.as_deref(), Some("This extension cannot be installed because it is not in the allowed list"));
         assert_eq!(row("a.other").install_allowed, (false, false));
         assert_eq!(row("b.yaml").install_allowed, (true, false));
         let buttons = workbench.extension_buttons(row("a.other"), false);
@@ -644,4 +645,124 @@ fn disallowed_root_stops_dispatch_before_dependencies(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(sent_jobs(&fixture.messages).is_empty());
     assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| item.message.raw.contains("allowed list"))));
+}
+
+#[gpui::test]
+fn gallery_dispatch_stops_when_the_host_changes(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("changed-host", &[("b.dep", &[], &[]), ("a.root", &["b.dep"], &[])], cx);
+    workbench.update(cx, |workbench, cx| {
+        let selection = ["b.dep", "a.root"].map(|id| workbench.stores.installable_extension(id, None, false, None).unwrap());
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"a": true, "b": true})));
+        drop(workbench.dispatch_gallery(selection.into(), vec![fixture.dir.join("dep"), fixture.dir.join("root")], Vec::new(), cx));
+    });
+    cx.run_until_parked();
+    let (Job::InstallGallery { gallery, waived_by_list, .. }, reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("dependency") };
+    assert_eq!(gallery.id, "b.dep");
+    assert!(waived_by_list);
+    reply.send(Ok(Vec::new())).unwrap();
+    workbench.update(cx, |workbench, cx| workbench.extension_host_started(cx));
+    cx.run_until_parked();
+    assert!(sent_jobs(&fixture.messages).is_empty());
+    assert!(workbench.read_with(cx, |workbench, _| workbench.notifications.model.items.iter().any(|item| item.message.raw.contains("host changed"))));
+}
+
+#[gpui::test]
+fn denied_while_addition_is_pending_removes_only_once(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-add-reply", &[], cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    user.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
+        workbench.set_installed_extensions(Vec::new(), user, Vec::new(), cx);
+        set_allowed(workbench, json!({"a": false}), cx);
+        set_allowed(workbench, json!("*"), cx);
+    });
+    cx.run_until_parked();
+    let (Job::Delta(add, _), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("addition") };
+    assert_eq!(add[0].id, "a.root");
+    workbench.update(cx, |workbench, cx| set_allowed(workbench, json!({"a": false}), cx));
+    assert!(sent_deltas(&fixture.messages).is_empty());
+    reply.send(Ok(add.clone())).unwrap();
+    cx.run_until_parked();
+    let (Job::Delta(start, stop), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("removal") };
+    assert!(start.is_empty());
+    assert_eq!(stop, ["a.root"]);
+    reply.send(Ok(add)).unwrap();
+    cx.run_until_parked();
+    assert!(sent_deltas(&fixture.messages).is_empty(), "already activated, waiting for restart");
+}
+
+#[gpui::test]
+fn bulk_enablement_skips_disallowed_extensions(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-bulk", &[], cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    let root = user.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
+    let path = fixture.dir.join("blocked.vsix");
+    let manifest = json!({"name":"blocked","publisher":"b","version":"1.0.0","engines":{"vscode":"*"}});
+    std::fs::write(&path, exthost::zip::write_stored(&[("extension/package.json", manifest.to_string().as_bytes())])).unwrap();
+    user.install_vsix(&path).unwrap();
+    workbench.update(cx, |workbench, cx| {
+        workbench.set_installed_extensions(Vec::new(), user, Vec::new(), cx);
+        workbench.extensions = vec![root];
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"a": true})));
+    });
+    for (command, enable) in [("workbench.extensions.action.disableAll", false), ("workbench.extensions.action.enableAll", true)] {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, Vec::new(), window, cx)));
+        cx.run_until_parked();
+        let (Job::Delta(add, remove), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("bulk delta") };
+        if enable {
+            assert_eq!(add.iter().map(|local| local.id.as_str()).collect::<Vec<_>>(), ["a.root"]);
+            assert!(remove.is_empty());
+        } else {
+            assert!(add.is_empty());
+            assert_eq!(remove, ["a.root"]);
+        }
+        reply.send(Ok(add)).unwrap();
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.find_extension("a.root").unwrap().running, enable);
+            assert_eq!(workbench.find_extension("b.blocked").unwrap().enablement, crate::extension_enablement::EnablementState::DisabledByAllowlist);
+            assert!(workbench.notifications.model.items.is_empty());
+        });
+    }
+}
+
+#[gpui::test]
+fn allowed_status_in_the_list_and_editor_tracks_installation(cx: &mut TestAppContext) {
+    let (fixture, workbench, cx) = workbench_on_gallery("allowed-status", &[("a.root", &[], &[])], cx);
+    let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+    cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(700.)));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.set_installed_extensions(Vec::new(), user.clone_for_profile(), Vec::new(), cx);
+        workbench.update_setting("extensions.autoUpdate", json!("off"));
+        workbench.search_extensions("@id:a.root", window, cx);
+    });
+    cx.run_until_parked();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"b": true})));
+        workbench.refresh_extensions_views(cx);
+        workbench.open_extension_editor(workbench.extensions_viewlet.panes[0].extensions[0].clone(), false, window, cx);
+    });
+    for action in ["cannot be installed", "is disabled"] {
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("extension-policy-status").is_some());
+        assert!(cx.debug_bounds("extension-auto-update").is_none());
+        assert!(cx.debug_bounds("extension-row-policy").is_some());
+        workbench.read_with(cx, |workbench, _| {
+            let row = &workbench.extensions_viewlet.panes[0].extensions[0];
+            assert_eq!(row.not_allowed_reason.as_deref().unwrap(), format!("This extension {action} because it is not in the allowed list"));
+        });
+        if action == "cannot be installed" {
+            let installer = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
+            installer.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
+            workbench.update(cx, |workbench, cx| workbench.refresh_extensions_views(cx));
+        }
+    }
+    workbench.update(cx, |workbench, cx| {
+        workbench.extensions_viewlet.set_allowed(None);
+        workbench.refresh_extensions_views(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("extension-policy-status").is_none());
+    assert!(cx.debug_bounds("extension-auto-update").is_some());
 }

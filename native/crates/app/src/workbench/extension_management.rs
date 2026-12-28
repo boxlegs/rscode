@@ -138,7 +138,7 @@ impl Workbench {
                         continue;
                     }
                     queued.push(other.id.to_lowercase());
-                    jobs.push(Job::InstallGallery(stores.download(&other, Operation::Install, &downloads, verify_signature)?, Box::new(other)));
+                    jobs.push(Job::InstallGallery { path: stores.download(&other, Operation::Install, &downloads, verify_signature)?, gallery: Box::new(other), waived_by_list: false });
                 }
             }
             jobs.extend(vsixs.into_iter().map(Job::InstallVsix));
@@ -586,6 +586,11 @@ impl Workbench {
     /// Downloads are complete. Recheck the whole selection before the first write and each remaining
     /// package after a host reply. An approval belongs to this install until its publisher succeeds.
     fn dispatch_gallery(&mut self, selection: Vec<exthost::stores::GalleryExtension>, paths: Vec<PathBuf>, mut approved: Vec<String>, cx: &mut Context<Self>) -> Outcome {
+        let host_start = self.extension_host_starts;
+        let check_host = move |workbench: &Workbench| {
+            anyhow::ensure!(workbench.is_current_host(host_start), "The extension host changed during installation. Try again.");
+            anyhow::Ok(())
+        };
         let root = selection.last().expect("a gallery install includes its root");
         let mut required = std::collections::HashSet::new();
         let mut pending = vec![root];
@@ -603,6 +608,7 @@ impl Workbench {
                     let remaining = &selection[index..];
                     let reply = loop {
                         let prompt = workbench.update(cx, |workbench, cx| -> anyhow::Result<_> {
+                            check_host(workbench)?;
                             let root = selection.last().unwrap();
                             workbench.extensions_viewlet.allowed.gallery(root).map_err(exthost::stores::vscode::InstallError::NotAllowed)?;
                             for package in remaining {
@@ -618,17 +624,23 @@ impl Workbench {
                             approved.extend(prompt.await.ok().flatten().context(super::trusted_publishers::CANCELED)?);
                             continue;
                         }
-                        break workbench.update(cx, |workbench, _| workbench.host.run_extensions(Job::InstallGallery(path, Box::new(extension.clone()))))?;
+                        break workbench.update(cx, |workbench, _| {
+                            check_host(workbench)?;
+                            let waived_by_list = workbench.requires_publisher_waiver(extension, &approved);
+                            anyhow::Ok(workbench.host.run_extensions(Job::InstallGallery { path, gallery: Box::new(extension.clone()), waived_by_list }))
+                        })??;
                     };
                     match reply.await.unwrap_or_else(|_| Err("The extension host is not running.".into())) {
                         Ok(running) => workbench.update(cx, |workbench, cx| {
-                            workbench.set_running_extensions(running, cx);
+                            check_host(workbench)?;
+                            workbench.apply_extension_reply(running, cx);
                             let key = extension.publisher_trust_key();
                             if approved.contains(&key) {
                                 workbench.trust_publishers(&[(key, extension.publisher_display_name.clone())]);
                             }
                             cx.notify();
-                        })?,
+                            anyhow::Ok(())
+                        })??,
                         Err(error) if required.contains(&extension.id.to_lowercase()) => anyhow::bail!(error),
                         Err(error) => { failure.get_or_insert(error); }
                     }
@@ -653,6 +665,22 @@ impl Workbench {
         Outcome::Pending(receiver)
     }
 
+    /// A policy change while the host reply was in flight could not see these additions.
+    /// Compare with the previous snapshot so an activated extension kept after removal is never retried.
+    fn apply_extension_reply(&mut self, running: Vec<ScannedExtension>, cx: &mut Context<Self>) {
+        let added: Vec<_> = running.iter().filter(|next| !self.extensions.iter().any(|old| old.id.eq_ignore_ascii_case(&next.id) && old.location == next.location))
+            .map(|extension| extension.id.clone()).collect();
+        self.set_running_extensions(running, cx);
+        if added.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = self.local_extensions_where(|local| added.iter().any(|id| id.eq_ignore_ascii_case(&local.id)))
+            .into_iter().filter(|extension| !extension.enablement.is_enabled()).map(|extension| extension.identifier().id).collect();
+        if !removed.is_empty() {
+            drop(self.run_extension_jobs(vec![Job::Delta(Vec::new(), removed)], None, cx, |error| error));
+        }
+    }
+
     /// Runs the jobs one after another on the host thread, then reads the contributions of the running extensions.
     /// The first failure is shown and rejects the command, as `onUnexpectedError` and the rethrow upstream do.
     pub(super) fn run_extension_jobs(&mut self, jobs: Vec<Job>, done: Option<std::borrow::Cow<'static, str>>, cx: &mut Context<Self>, error_text: impl Fn(String) -> String + 'static) -> Outcome {
@@ -664,7 +692,7 @@ impl Workbench {
                 let reply = reply.await.unwrap_or_else(|_| Err("The extension host is not running.".into()));
                 let updated = workbench.update(cx, |workbench, cx| {
                     match reply {
-                        Ok(running) => workbench.set_running_extensions(running, cx),
+                        Ok(running) => workbench.apply_extension_reply(running, cx),
                         Err(error) if result.is_ok() => {
                             let error = error_text(error);
                             workbench.notify_error(error.clone());
@@ -899,6 +927,16 @@ fn vsix_file_name(id: &str, version: &str, target_platform: &str) -> anyhow::Res
 }
 
 /// Keep gallery errors structured until the UI can format them in the active display language.
+pub(super) fn allowed_message(reason: &exthost::allowed_extensions::NotAllowed, installed: bool) -> String {
+    let (key, english) = reason.text();
+    let reason = crate::nls::localize_args(&format!("vs/platform/extensionManagement/common/allowedExtensionsService#{key}"), english, &reason.arguments());
+    if installed {
+        crate::nls::localize_args("vs/workbench/contrib/extensions/browser/extensionsActions#disabled - not allowed", "This extension is disabled because {0}", &[&reason])
+    } else {
+        crate::nls::localize_args("vs/platform/extensionManagement/common/abstractExtensionManagementService#not allowed to install", exthost::allowed_extensions::CANNOT_INSTALL, &[&reason])
+    }
+}
+
 fn install_error(error: &anyhow::Error) -> String {
     use exthost::stores::vscode::InstallError;
     match error.downcast_ref::<InstallError>() {
@@ -910,11 +948,7 @@ fn install_error(error: &anyhow::Error) -> String {
         Some(InstallError::Incompatible(id, version)) => crate::nls::localize_args("vs/platform/extensionManagement/common/abstractExtensionManagementService#notFoundCompatibleDependency", "Can't install '{0}' extension because it is not compatible with the current version of {1} (version {2}).", &[id, exthost::product_name(), version]),
         Some(InstallError::Signature(code)) => crate::nls::localize_args("vs/platform/extensionManagement/node/extensionManagementService#signature verification failed", "Signature verification failed with '{0}' error.", &[code]),
         // abstractExtensionManagementService.ts `canInstall` and extensionManagementService.ts `install(vsix)`.
-        Some(InstallError::NotAllowed(reason)) => {
-            let (key, english) = reason.text();
-            let reason = crate::nls::localize_args(&format!("vs/platform/extensionManagement/common/allowedExtensionsService#{key}"), english, &reason.arguments());
-            crate::nls::localize_args("vs/platform/extensionManagement/common/abstractExtensionManagementService#not allowed to install", exthost::allowed_extensions::CANNOT_INSTALL, &[&reason])
-        }
+        Some(InstallError::NotAllowed(reason)) => allowed_message(reason, false),
         None => format!("{error:#}"),
     }
 }

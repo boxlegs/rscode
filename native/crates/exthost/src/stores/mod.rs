@@ -214,7 +214,7 @@ impl Client {
 
     fn get_extensions(&self, infos: &[ExtensionInfo], compatible: bool) -> anyhow::Result<Vec<GalleryExtension>> {
         match self {
-            Client::Static(registry) => registry.get_extensions(infos),
+            Client::Static(registry) => registry.get_extensions(infos, compatible),
             Client::VsCode(gallery) => gallery.get_extensions(infos, compatible),
             Client::Zed(zed) => zed.get_extensions(infos),
         }
@@ -242,7 +242,19 @@ impl Client {
                 registry.dependencies(id, dependencies, pack, installed, pre_release)
             }
             Client::VsCode(gallery) => gallery.dependencies_and_packs(id, dependencies, pack, installed, pre_release),
-            Client::Zed(_) => Ok(Vec::new()),
+            Client::Zed(zed) => {
+                let mut seen: std::collections::HashSet<_> = installed.iter().map(|local| local.id.to_ascii_lowercase()).collect();
+                seen.insert(id.to_ascii_lowercase());
+                let infos: Vec<_> = dependencies.iter().chain(pack).filter(|member| seen.insert(member.to_ascii_lowercase()))
+                    .map(|member| ExtensionInfo { id: member.clone(), uuid: None, version: None, pre_release: false }).collect();
+                let found = zed.get_extensions(&infos)?;
+                for info in &infos {
+                    if dependencies.iter().any(|dep| dep.eq_ignore_ascii_case(&info.id)) && !found.iter().any(|row| row.id.eq_ignore_ascii_case(&info.id)) {
+                        anyhow::bail!("Missing dependency '{}'", info.id);
+                    }
+                }
+                Ok(found)
+            }
         }
     }
 
@@ -662,11 +674,13 @@ impl Stores {
         }
         let store = self.stores_for(id, store)?[0];
         let found = self.client(store).dependencies(id, dependencies, pack, installed, pre_release)?;
-        // A dependency or pack member the allowed list refuses fails the lookup, before any of them downloads.
-        match found.iter().find_map(|extension| self.allowed.gallery(extension).err()) {
-            Some(reason) => Err(vscode::InstallError::NotAllowed(reason).into()),
-            None => Ok(found),
-        }
+        let required = dependencies.iter().chain(found.iter().flat_map(|extension| &extension.dependencies))
+            .map(|id| id.to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
+        found.into_iter().filter_map(|extension| match self.allowed.gallery(&extension) {
+            Ok(()) => Some(Ok(extension)),
+            Err(reason) if required.contains(&extension.id.to_ascii_lowercase()) => Some(Err(vscode::InstallError::NotAllowed(reason).into())),
+            Err(_) => None,
+        }).collect()
     }
 
     /// `getAllCompatibleVersions` in `store`, else in the first enabled store that knows the extension; an earlier

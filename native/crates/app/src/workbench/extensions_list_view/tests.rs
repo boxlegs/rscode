@@ -54,7 +54,7 @@ fn the_manage_menu_lists_the_extension_context_menu(cx: &mut TestAppContext) {
         state: ExtensionState::Installed,
         enablement: EnablementState::EnabledGlobally,
         running: true,
-        install_allowed: (true, true), restart_required: false,
+        install_allowed: (true, true), not_allowed_reason: None, restart_required: false,
     };
     let builtin = Extension { local: Some(ScannedExtension { id: "vscode.emmet".into(), location: app_root.clone(), description: json!({ "isBuiltin": true }).into() }), ..configured.clone() };
     workbench.update(cx, |workbench, _| {
@@ -133,7 +133,7 @@ fn the_manage_menu_installs_a_version_and_toggles_an_ignored_recommendation(cx: 
     let theme = load_theme(&[themes], "Dark Modern").unwrap();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(std::sync::mpsc::channel().0), cx));
     let gallery = exthost::stores::GalleryExtension { id: "pub.ext".into(), uuid: "uuid-pub.ext".into(), is_signed: true, detail_link: "https://open-vsx.org/extension/pub/ext".into(), store: "open-vsx".into(), ..Default::default() };
-    let extension = Extension { local: None, gallery: Some(gallery), state: ExtensionState::Uninstalled, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), restart_required: false };
+    let extension = Extension { local: None, gallery: Some(gallery), state: ExtensionState::Uninstalled, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), not_allowed_reason: None, restart_required: false };
     let ids = |extension: &Extension, cx: &mut gpui::VisualTestContext| {
         let actions = workbench.update_in(cx, |workbench, window, _| workbench.manage_extension_actions(extension, false, window));
         actions.into_iter().filter_map(|action| match action {
@@ -264,7 +264,7 @@ fn update_buttons_keep_the_extension_id_and_version(cx: &mut TestAppContext) {
         state: ExtensionState::Installed,
         enablement: EnablementState::EnabledGlobally,
         running: true,
-        install_allowed: (true, true), restart_required: false,
+        install_allowed: (true, true), not_allowed_reason: None, restart_required: false,
     };
     for (editor, expected) in [(false, "Aktualizuj"), (true, "Zainstaluj wersję 2.0.0")] {
         let buttons = workbench.read_with(cx, |workbench, _| workbench.extension_buttons(&extension, editor));

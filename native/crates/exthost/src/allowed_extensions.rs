@@ -128,7 +128,10 @@ impl AllowedExtensions {
 
     /// `isAllowed`: the extension's own entry decides, then its publisher's, then `*`; without any it is refused.
     pub fn is_allowed(&self, candidate: &Candidate) -> Result<(), NotAllowed> {
-        let list = self.list();
+        Self::check(&self.list(), candidate)
+    }
+
+    fn check(list: &List, candidate: &Candidate) -> Result<(), NotAllowed> {
         let Some(entries) = &list.entries else { return Ok(()) };
         let id = candidate.id.to_lowercase();
         if let Some(value) = entries.get(&id) {
@@ -181,13 +184,23 @@ impl AllowedExtensions {
 
     /// `isAllowed(gallery)`: this version of a store's extension.
     pub fn gallery(&self, extension: &GalleryExtension) -> Result<(), NotAllowed> {
-        self.is_allowed(&Candidate {
+        self.is_allowed(&Self::gallery_candidate(extension))
+    }
+
+    /// Both conditions must hold on the same policy snapshot, even during a settings change.
+    pub fn waives_publisher_consent(&self, extension: &GalleryExtension) -> bool {
+        let list = self.list();
+        extension.publisher_authority.is_none() && list.entries.is_some() && Self::check(&list, &Self::gallery_candidate(extension)).is_ok()
+    }
+
+    fn gallery_candidate(extension: &GalleryExtension) -> Candidate<'_> {
+        Candidate {
             id: &extension.id,
             publisher_display_name: Some(&extension.publisher_display_name),
             version: Some(&extension.version),
             pre_release: extension.is_pre_release_version,
             target_platform: Some(extension.target_platform),
-        })
+        }
     }
 
     /// `isAllowed(local)`: an installed extension as `UserExtensions::scan` describes it. One installed without a

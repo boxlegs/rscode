@@ -594,3 +594,15 @@ fn static_store_requires_a_pin_and_cannot_disable_verification() {
     entry["verify"] = json!("none");
     assert_eq!(merged(&json!([]), &json!([entry])).1.len(), 1);
 }
+
+#[test]
+fn zed_skips_only_optional_disallowed_members() {
+    let (url, _) = serve_zed(vec![zed_row("toml", "1.1.0", &["grammars"], Some("0.7.0"))], Vec::new());
+    let stores = Stores::new(vec![zed_store(&url)], VERSION);
+    let members = ["zed.toml".to_owned()];
+    let resolve = |deps: &[String], pack: &[String]| stores.dependencies_and_packs(Some("zed-local"), "zed.root", deps, pack, &[], false);
+    assert_eq!(resolve(&members, &[]).unwrap()[0].id, "zed.toml");
+    stores.allowed().set(Some(&json!({"zed.toml": false, "*": true})));
+    assert!(resolve(&[], &members).unwrap().is_empty());
+    assert!(resolve(&members, &[]).unwrap_err().to_string().contains("allowed list"));
+}
