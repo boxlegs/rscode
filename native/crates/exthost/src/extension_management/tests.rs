@@ -672,6 +672,21 @@ fn refusal_survives_cleanup_failure_and_preserves_the_original() {
 }
 
 #[test]
+fn restores_backup_after_staged_removal_fails() {
+    let fixture = Fixture::new("failed-staged-removal");
+    let location = fixture.root.join("extension");
+    let saved = fixture.root.join("backup");
+    std::fs::create_dir(&saved).unwrap();
+    std::fs::write(saved.join("main.js"), "original").unwrap();
+    // Renaming a regular file succeeds, but removing it as a directory fails.
+    std::fs::write(&location, "staged").unwrap();
+    let staged = StagedFolder { location: location.clone(), backup: Some(saved) };
+
+    assert!(staged.restore(&fixture.extensions, &location).is_err());
+    assert_eq!(std::fs::read_to_string(location.join("main.js")).unwrap(), "original");
+}
+
+#[test]
 fn queued_refused_replacement_keeps_the_running_version() {
     use std::io::Write;
     use crate::frame::{Frame, FrameType, encode_frame};
