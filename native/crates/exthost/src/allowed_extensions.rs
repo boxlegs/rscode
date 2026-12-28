@@ -123,6 +123,12 @@ impl AllowedExtensions {
         drop(previous);
     }
 
+    /// Order the final admission check and profile rename against changes made by `set`.
+    pub(crate) fn publish_checked<T>(&self, publish: impl FnOnce(&List) -> T) -> T {
+        let policy = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        publish(&policy)
+    }
+
     pub(crate) fn list(&self) -> Arc<List> {
         self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
     }

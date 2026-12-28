@@ -42,30 +42,6 @@ pub struct UserExtensions {
 
 const EXPIRED_WAIVER: &str = "The allowed list changed. Confirm publisher trust and try again.";
 
-struct ProfileRollback<'a> {
-    file: &'a Path,
-    created: bool,
-    installed: Value,
-    replaced: Vec<Value>,
-}
-
-impl ProfileRollback<'_> {
-    fn restore(self, user: &UserExtensions) -> anyhow::Result<()> {
-        if !self.file.try_exists()? {
-            return Ok(());
-        }
-        let mut entries = user.read_profile_inner(self.file, false)?;
-        let Some(index) = entries.iter().position(|entry| entry == &self.installed) else { return Ok(()) };
-        entries.remove(index);
-        entries.extend(self.replaced);
-        if self.created && entries.is_empty() {
-            std::fs::remove_file(self.file)?;
-            return Ok(());
-        }
-        user.write_profile(self.file, &entries)
-    }
-}
-
 fn with_cleanup(error: anyhow::Error, cleanup: anyhow::Result<()>) -> anyhow::Error {
     match cleanup {
         Ok(()) => error,
@@ -87,7 +63,7 @@ impl StagedFolder {
         if self.backup.is_none() && user.locations_in_profiles().contains(&self.location) {
             return Ok(());
         }
-        let deleted = delete_folder(&self.location);
+        let deleted = if self.location.try_exists()? { delete_folder(&self.location) } else { Ok(()) };
         if let Some(backup) = self.backup && !self.location.try_exists()? {
             std::fs::rename(backup, self.location)?;
         }
@@ -112,20 +88,29 @@ impl PendingInstall {
                 std::fs::rename(&folder.location, &self.extension.location)?;
                 folder.location.clone_from(&self.extension.location);
             }
-            user.add_to_profile(&self.file, self.entry, Some(&self.key))
+            user.unset_for_removal(&self.key)?;
+            user.add_to_profile(&self.file, self.entry.take(), |temp| {
+                user.allowed.publish_checked(|policy| {
+                    self.check_admission_with(policy)?;
+                    Ok(std::fs::rename(temp, &self.file)?)
+                })
+            })
         });
-        if let Err(error) = result {
-            return Err(with_cleanup(error, self.extracted.map_or(Ok(()), |folder| folder.restore(user))));
-        }
+        let replaced = result.map_err(|error| with_cleanup(error, self.extracted.take().map_or(Ok(()), |folder| folder.restore(user))))?;
+        let marked = user.set_for_removal(&replaced);
         if let Some(backup) = self.extracted.and_then(|folder| folder.backup) {
             // A leftover hidden backup is safe for startup cleanup.
             let _ = std::fs::remove_dir_all(backup);
         }
+        marked?;
         Ok(self.extension)
     }
 
     fn check_admission(&self, user: &UserExtensions) -> anyhow::Result<()> {
-        let policy = user.allowed.list();
+        self.check_admission_with(&user.allowed.list())
+    }
+
+    fn check_admission_with(&self, policy: &allowed_extensions::List) -> anyhow::Result<()> {
         if let Some(gallery) = &self.waiver {
             anyhow::ensure!(policy.waives_publisher_consent(gallery), EXPIRED_WAIVER);
         }
@@ -452,7 +437,9 @@ impl UserExtensions {
         let mut metadata = target.and_then(|target| target["metadata"].as_object().cloned()).unwrap_or_default();
         metadata.extend(entry["metadata"].as_object().cloned().unwrap_or_default());
         metadata.insert("isApplicationScoped".into(), json!(application_scoped));
-        self.add_to_profile(file, profile_entry(id, entry["version"].as_str().unwrap_or_default(), &self.entry_location(entry), Value::Object(metadata)), None)
+        let installed = profile_entry(id, entry["version"].as_str().unwrap_or_default(), &self.entry_location(entry), Value::Object(metadata));
+        let replaced = self.add_to_profile(file, installed, |temp| Ok(std::fs::rename(temp, file)?))?;
+        self.set_for_removal(&replaced)
     }
 
     /// `ExtensionsScanner.cleanUp` at startup: deletes `.vsctmp` folders and the folders marked as removed.
@@ -543,8 +530,8 @@ impl UserExtensions {
         Ok(entries)
     }
 
-    /// `addExtensionsToProfile`: other versions of the id leave the profile and are marked for removal.
-    fn add_to_profile(&self, file: &Path, installed: Value, unset: Option<&str>) -> anyhow::Result<()> {
+    /// `addExtensionsToProfile`: stage the new profile and return displaced entries for removal only after publication.
+    fn add_to_profile(&self, file: &Path, installed: Value, publish: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<Vec<Value>> {
         let created = !file.try_exists()?;
         let mut profile = self.read_profile_inner(file, false)?;
         let mut replaced: Vec<Value> = profile.extract_if(.., |entry| entry_id(entry).eq_ignore_ascii_case(entry_id(&installed))).collect();
@@ -552,13 +539,16 @@ impl UserExtensions {
         if created {
             replaced.retain(|entry| self.entry_location(entry) != self.entry_location(&installed));
         }
-        profile.push(installed.clone());
-        self.write_profile(file, &profile)?;
-        let rollback = ProfileRollback { file, created, installed, replaced };
-        if let Err(error) = self.update_removed(&rollback.replaced, unset) {
-            return Err(with_cleanup(error, rollback.restore(self)));
+        profile.push(installed);
+        let temp = file.with_file_name(format!(".extensions-{}.json", unique_suffix()));
+        if let Err(error) = self.write_profile(&temp, &profile).and_then(|()| publish(&temp)) {
+            let cleanup = match std::fs::remove_file(temp) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            };
+            return Err(with_cleanup(error, cleanup));
         }
-        Ok(())
+        Ok(replaced)
     }
 
     fn write_profile(&self, file: &Path, entries: &[Value]) -> anyhow::Result<()> {
@@ -672,7 +662,6 @@ impl UserExtensions {
                 _ => Ok(()),
             };
         }
-        // Publish both the old-version marks and the new-version unmark in one final rename.
         let temp = self.folder.join(format!(".obsolete.{}", unique_suffix()));
         let result = std::fs::write(&temp, serde_json::to_vec(removed)?).and_then(|()| std::fs::rename(&temp, file));
         if result.is_err() {
@@ -683,14 +672,7 @@ impl UserExtensions {
 
     /// ExtensionsWatcher `deleteExtensions`: only a folder no profile lists any more is marked.
     fn set_for_removal(&self, entries: &[Value]) -> anyhow::Result<()> {
-        self.update_removed(entries, None)
-    }
-
-    fn update_removed(&self, entries: &[Value], unset: Option<&str>) -> anyhow::Result<()> {
         let mut removed = self.removed()?;
-        if let Some(key) = unset {
-            removed.remove(key);
-        }
         let in_use = self.locations_in_profiles();
         for entry in entries {
             let location = self.entry_location(entry);

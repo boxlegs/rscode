@@ -526,30 +526,59 @@ fn only_gallery_metadata_can_supply_the_publisher_organization() {
     assert!(user.allowed.local(&user.scan().unwrap().into_iter().find(|extension| extension.id.eq_ignore_ascii_case("port.sample")).unwrap()).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
-fn rollback_preserves_other_profile_and_removal_entries() {
-    let fixture = Fixture::new("rollback-entries");
+fn waiver_revoked_during_commit_restores_the_backup_without_publishing() {
+    let fixture = Fixture::new("waiver-during-commit");
     let user = &fixture.extensions;
-    let file = &user.extensions_file;
-    let installed = profile_entry("port.sample", "2.0.0", &user.folder.join("port.sample-2.0.0"), Value::Null);
-    let old = profile_entry("port.sample", "1.0.0", &user.folder.join("port.sample-1.0.0"), Value::Null);
-    let other = profile_entry("other.ext", "1.0.0", &user.folder.join("other.ext-1.0.0"), Value::Null);
-    for created in [true, false] {
-        user.write_profile(file, std::slice::from_ref(&installed)).unwrap();
-        let rollback = ProfileRollback { file, created, installed: installed.clone(), replaced: if created { vec![] } else { vec![old.clone()] } };
-        user.write_profile(file, &[installed.clone(), other.clone()]).unwrap();
-        std::fs::write(user.folder.join(".obsolete"), r#"{"other.ext-0.9.0":true}"#).unwrap();
-        rollback.restore(user).unwrap();
-        let mut expected = vec![other.clone()];
-        if !created {
-            expected.push(old.clone());
-        }
-        assert_eq!(user.profile().unwrap(), expected);
-        assert_eq!(user.removed().unwrap()["other.ext-0.9.0"], true);
-    }
-    user.write_profile(file, std::slice::from_ref(&installed)).unwrap();
-    ProfileRollback { file, created: true, installed, replaced: vec![] }.restore(user).unwrap();
-    assert!(!file.exists());
+    user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let before = std::fs::read(&user.extensions_file).unwrap();
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "2.0.0".into(), target_platform: "universal", ..Default::default() };
+    let location = user.folder.join(extension_key(&gallery));
+    std::fs::create_dir(&location).unwrap();
+    let original = location.join("original");
+    std::fs::write(&original, "old").unwrap();
+    user.allowed.set(Some(&json!({"port":true})));
+    let pending = user.install_gallery_with_consent(&fixture.vsix("2.0.0", "^1.80.0"), &gallery, true).unwrap();
+    assert!(!original.exists());
+
+    // The removal-list read in commit starts after the initial admission check.
+    let pipe = user.folder.join(".obsolete");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    std::thread::scope(|scope| {
+        let install = scope.spawn(|| pending.commit(user));
+        let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        user.allowed.set(Some(&json!("*")));
+        drop(writer);
+        assert_eq!(install.join().unwrap().unwrap_err().to_string(), EXPIRED_WAIVER);
+    });
+    assert_eq!(std::fs::read(&user.extensions_file).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "old");
+    assert!(!location.join("package.json").exists());
+    assert!(std::fs::read_dir(&user.folder).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().starts_with('.')));
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_old_version_mark_keeps_the_published_install() {
+    let fixture = Fixture::new("failed-old-version-mark");
+    let user = &fixture.extensions;
+    user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let pending = user.prepare_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
+    let pipe = user.folder.join(".obsolete");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    std::thread::scope(|scope| {
+        let install = scope.spawn(|| pending.commit(user));
+        let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        // Let unmarking succeed but fail the next read, after publication.
+        std::fs::create_dir(&pipe).unwrap();
+        drop(writer);
+        assert!(install.join().unwrap().is_err());
+    });
+    assert_eq!(user.profile().unwrap()[0]["version"], "2.0.0");
+    assert!(user.folder.join("port.sample-2.0.0/package.json").is_file());
 }
 
 #[test]
