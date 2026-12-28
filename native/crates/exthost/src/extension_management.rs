@@ -59,13 +59,13 @@ struct StagedFolder {
 }
 
 impl StagedFolder {
-    fn restore(self, user: &UserExtensions) -> anyhow::Result<()> {
-        if self.backup.is_none() && user.locations_in_profiles().contains(&self.location) {
+    fn restore(self, user: &UserExtensions, destination: &Path) -> anyhow::Result<()> {
+        if self.location == destination && self.backup.is_none() && user.locations_in_profiles().contains(&self.location) {
             return Ok(());
         }
         let deleted = if self.location.try_exists()? { delete_folder(&self.location) } else { Ok(()) };
-        if let Some(backup) = self.backup && !self.location.try_exists()? {
-            std::fs::rename(backup, self.location)?;
+        if let Some(backup) = self.backup && !destination.try_exists()? {
+            std::fs::rename(backup, destination)?;
         }
         deleted
     }
@@ -83,20 +83,41 @@ struct PendingInstall {
 
 impl PendingInstall {
     fn commit(mut self, user: &UserExtensions) -> anyhow::Result<ScannedExtension> {
+        let mut removed_obsolete = false;
         let result = self.check_admission(user).and_then(|()| {
-            if let Some(folder) = &mut self.extracted && folder.location != self.extension.location {
-                std::fs::rename(&folder.location, &self.extension.location)?;
-                folder.location.clone_from(&self.extension.location);
-            }
-            user.unset_for_removal(&self.key)?;
-            user.add_to_profile(&self.file, self.entry.take(), |temp| {
+            removed_obsolete = user.unset_for_removal(&self.key)?;
+            let file = self.file.clone();
+            user.add_to_profile(&file, self.entry.take(), |temp| {
                 user.allowed.publish_checked(|policy| {
                     self.check_admission_with(policy)?;
-                    Ok(std::fs::rename(temp, &self.file)?)
+                    let destination = &self.extension.location;
+                    if let Some(folder) = &mut self.extracted {
+                        if destination.try_exists()? {
+                            let saved = user.folder.join(format!(".{}{}", unique_suffix(), DELETED_FOLDER_POSTFIX));
+                            std::fs::rename(destination, &saved).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(&self.extension.description)))?;
+                            folder.backup = Some(saved);
+                        }
+                        std::fs::rename(&folder.location, destination)?;
+                        folder.location.clone_from(destination);
+                    }
+                    Ok(std::fs::rename(temp, &file)?)
                 })
             })
         });
-        let replaced = result.map_err(|error| with_cleanup(error, self.extracted.take().map_or(Ok(()), |folder| folder.restore(user))))?;
+        let replaced = result.map_err(|mut error| {
+            let destination = &self.extension.location;
+            if let Some(folder) = self.extracted.take() {
+                error = with_cleanup(error, folder.restore(user, destination));
+            }
+            if removed_obsolete && destination.try_exists().unwrap_or(false) && !user.locations_in_profiles().contains(destination) {
+                let restore = user.removed().and_then(|mut removed| {
+                    removed.insert(self.key.clone(), json!(true));
+                    user.write_removed(&removed)
+                });
+                error = with_cleanup(error, restore);
+            }
+            error
+        })?;
         let marked = user.set_for_removal(&replaced);
         if let Some(backup) = self.extracted.and_then(|folder| folder.backup) {
             // A leftover hidden backup is safe for startup cleanup.
@@ -345,36 +366,13 @@ impl UserExtensions {
             }
         };
         let file = if application_scoped { &default_file } else { &self.extensions_file };
-        let staged = extract.then(|| self.extract(fill)).transpose()?;
-        let mut backup = None;
-        let prepare = (|| -> anyhow::Result<()> {
-            // Check the removal list is readable before replacing a folder. Commit reads its latest contents.
-            self.removed()?;
-            check_policy()?;
-            if let Some(temp) = &staged && location.exists() {
-                let saved = self.folder.join(format!(".{}{}", unique_suffix(), DELETED_FOLDER_POSTFIX));
-                std::fs::rename(&location, &saved).with_context(|| format!("Please restart {} before reinstalling {}.", crate::product_name(), display_name(manifest)))?;
-                backup = Some(saved);
-                std::fs::rename(temp, &location)?;
-            }
-            Ok(())
-        })();
-        if let Err(mut error) = prepare {
-            if let Some(temp) = staged {
-                error = with_cleanup(error, std::fs::remove_dir_all(temp).map_err(Into::into));
-            }
-            if let Some(saved) = backup && !location.exists() {
-                error = with_cleanup(error, std::fs::rename(saved, &location).map_err(Into::into));
-            }
-            return Err(error);
-        }
         // A second window can rebuild a missing default profile from visible folders before admission.
-        let extracted = staged.map(|temp| StagedFolder { location: if backup.is_some() { location.clone() } else { temp }, backup });
+        let extracted = extract.then(|| self.extract(fill)).transpose()?.map(|location| StagedFolder { location, backup: None });
         let metadata = Value::Object(metadata);
         let scan_location = extracted.as_ref().map_or(&location, |folder| &folder.location);
-        let mut extension = match self.scan_valid(scan_location, &metadata) {
+        let mut extension = match self.removed().and_then(|_| check_policy()).and_then(|()| self.scan_valid(scan_location, &metadata)) {
             Ok(extension) => extension,
-            Err(error) => return Err(with_cleanup(error, extracted.map_or(Ok(()), |folder| folder.restore(self)))),
+            Err(error) => return Err(with_cleanup(error, extracted.map_or(Ok(()), |folder| folder.restore(self, &location)))),
         };
         if scan_location != &location {
             extension.location.clone_from(&location);
@@ -535,7 +533,7 @@ impl UserExtensions {
         let created = !file.try_exists()?;
         let mut profile = self.read_profile_inner(file, false)?;
         let mut replaced: Vec<Value> = profile.extract_if(.., |entry| entry_id(entry).eq_ignore_ascii_case(entry_id(&installed))).collect();
-        // A missing default profile is inferred from disk, including the just-extracted package.
+        // A missing default profile is inferred from disk, possibly including a reused folder.
         if created {
             replaced.retain(|entry| self.entry_location(entry) != self.entry_location(&installed));
         }
@@ -701,12 +699,13 @@ impl UserExtensions {
         entries
     }
 
-    fn unset_for_removal(&self, key: &str) -> anyhow::Result<()> {
+    fn unset_for_removal(&self, key: &str) -> anyhow::Result<bool> {
         let mut removed = self.removed()?;
-        if removed.remove(key).is_some() {
+        let changed = removed.remove(key).is_some();
+        if changed {
             self.write_removed(&removed)?;
         }
-        Ok(())
+        Ok(changed)
     }
 }
 

@@ -528,7 +528,66 @@ fn only_gallery_metadata_can_supply_the_publisher_organization() {
 
 #[cfg(unix)]
 #[test]
-fn waiver_revoked_during_commit_restores_the_backup_without_publishing() {
+fn waiver_revoked_during_commit_keeps_staged_install_out_of_concurrent_scan() {
+    let fixture = Fixture::new("scan-during-commit");
+    let user = &fixture.extensions;
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "1.0.0".into(), target_platform: "universal", ..Default::default() };
+    user.allowed.set(Some(&json!({"port":true})));
+    let pending = user.install_gallery_with_consent(&fixture.vsix("1.0.0", "^1.80.0"), &gallery, true).unwrap();
+    let other = user.clone_for_profile();
+    assert!(!user.extensions_file.exists());
+    let pipe = user.folder.join(".obsolete");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    std::thread::scope(|scope| {
+        let install = scope.spawn(|| pending.commit(user));
+        let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+        std::fs::remove_file(&pipe).unwrap();
+        let scanned = other.scan().unwrap();
+        user.allowed.set(Some(&json!("*")));
+        drop(writer);
+        assert_eq!(install.join().unwrap().unwrap_err().to_string(), EXPIRED_WAIVER);
+        assert!(scanned.is_empty());
+    });
+    assert!(!user.folder.join(extension_key(&gallery)).exists());
+    assert_eq!(std::fs::read_to_string(&user.extensions_file).unwrap(), "[]");
+}
+
+#[cfg(unix)]
+#[test]
+fn waiver_revoked_during_commit_restores_reused_folders_removal_key() {
+    let fixture = Fixture::new("obsolete-during-commit");
+    let user = &fixture.extensions;
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "1.0.0".into(), target_platform: "universal", ..Default::default() };
+    let vsix = fixture.vsix("1.0.0", "^1.80.0");
+    user.allowed.set(Some(&json!({"port":true})));
+    let old = user.install_gallery(&vsix, &gallery).unwrap();
+    user.uninstall(&gallery.id).unwrap();
+    let pending = user.install_gallery_with_consent(&vsix, &gallery, true).unwrap();
+    assert!(pending.extracted.is_none());
+    let key = extension_key(&gallery);
+    assert!(user.removed().unwrap().contains_key(&key));
+    // Block the profile read after commit has unmarked the reused folder.
+    let pipe = &user.extensions_file;
+    std::fs::remove_file(pipe).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    std::thread::scope(|scope| {
+        let install = scope.spawn(|| pending.commit(user));
+        let writer = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+        std::fs::remove_file(pipe).unwrap();
+        user.write_profile(pipe, &[]).unwrap();
+        assert!(!user.removed().unwrap().contains_key(&key));
+        user.allowed.set(Some(&json!("*")));
+        drop(writer);
+        assert_eq!(install.join().unwrap().unwrap_err().to_string(), EXPIRED_WAIVER);
+    });
+    assert!(old.location.is_dir());
+    assert!(user.profile().unwrap().is_empty());
+    assert_eq!(user.removed().unwrap().get(&key), Some(&json!(true)));
+}
+
+#[cfg(unix)]
+#[test]
+fn waiver_revoked_during_commit_keeps_the_original_without_publishing() {
     let fixture = Fixture::new("waiver-during-commit");
     let user = &fixture.extensions;
     user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
@@ -540,7 +599,7 @@ fn waiver_revoked_during_commit_restores_the_backup_without_publishing() {
     std::fs::write(&original, "old").unwrap();
     user.allowed.set(Some(&json!({"port":true})));
     let pending = user.install_gallery_with_consent(&fixture.vsix("2.0.0", "^1.80.0"), &gallery, true).unwrap();
-    assert!(!original.exists());
+    assert!(original.exists());
 
     // The removal-list read in commit starts after the initial admission check.
     let pipe = user.folder.join(".obsolete");
@@ -594,7 +653,7 @@ fn failed_removal_list_commit_restores_the_previous_version() {
 }
 
 #[test]
-fn refusal_survives_cleanup_failure_and_restores_the_backup() {
+fn refusal_survives_cleanup_failure_and_preserves_the_original() {
     let fixture = Fixture::new("backup-restore");
     let user = &fixture.extensions;
     let vsix = fixture.vsix("1.0.0", "^1.80.0");
@@ -602,8 +661,9 @@ fn refusal_survives_cleanup_failure_and_restores_the_backup() {
     std::fs::write(old.location.join("original"), "old").unwrap();
     let pending = user.prepare_vsix(&vsix).unwrap();
     // A file can be renamed away, but remove_dir_all then fails.
-    std::fs::remove_dir_all(&old.location).unwrap();
-    std::fs::write(&old.location, "file").unwrap();
+    let staged = &pending.extracted.as_ref().unwrap().location;
+    std::fs::remove_dir_all(staged).unwrap();
+    std::fs::write(staged, "file").unwrap();
     user.allowed.set(Some(&json!({})));
     let error = pending.commit(user).unwrap_err();
     assert!(matches!(error.downcast_ref::<crate::stores::vscode::InstallError>(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
