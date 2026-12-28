@@ -937,6 +937,10 @@ pub(super) fn allowed_message(reason: &exthost::allowed_extensions::NotAllowed, 
     }
 }
 
+fn host_not_running() -> String {
+    crate::nls::localize_args("rscode/workbench/extensions#hostNotRunning", "The extension host is not running.", &[])
+}
+
 fn install_error(error: &anyhow::Error) -> String {
     use exthost::stores::vscode::InstallError;
     match error.downcast_ref::<InstallError>() {
@@ -999,7 +1003,3 @@ fn id_and_version_splits_a_version_suffix() {
 
 #[cfg(test)]
 mod tests;
-
-fn host_not_running() -> String {
-    crate::nls::localize_args("rscode/workbench/extensions#hostNotRunning", "The extension host is not running.", &[])
-}

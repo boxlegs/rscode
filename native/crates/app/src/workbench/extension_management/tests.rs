@@ -824,3 +824,21 @@ fn allowed_status_in_the_list_and_editor_tracks_installation(cx: &mut TestAppCon
     assert!(cx.debug_bounds("extension-policy-status").is_none());
     assert!(cx.debug_bounds("extension-auto-update").is_some());
 }
+
+/// The reasons only the port has: a store that is off, removed, missing or changed.
+#[test]
+fn a_store_that_cannot_install_is_named_in_the_display_language() {
+    use exthost::stores::vscode::InstallError;
+    let _pack = crate::nls::test_pack::set(crate::nls::test_pack::gaps("de"));
+    let (id, store) = ("a.b".to_owned(), "Meins".to_owned());
+    for (error, message) in [
+        (InstallError::StoreDisabled(id.clone(), store.clone()), "Die Erweiterung „a.b“ kann nicht installiert werden, weil ihr Store „Meins“ deaktiviert ist."),
+        (InstallError::StoreRemoved(id.clone(), store), "Die Erweiterung „a.b“ kann nicht installiert werden, weil ihr Store „Meins“ entfernt wurde."),
+        (InstallError::NoStore(id.clone()), "Die Erweiterung „a.b“ kann nicht installiert werden, weil kein Erweiterungsstore aktiviert ist. Aktivieren Sie einen unter „Erweiterungen: Stores verwalten...“"),
+        (InstallError::SourceChanged(id.clone()), "Die Quelle von „a.b“ hat sich geändert oder wurde deaktiviert."),
+    ] {
+        assert_eq!(super::install_error(&error.into()), message);
+    }
+    // The error itself stays English, for a caller without the pack.
+    assert_eq!(InstallError::NotFound(id, None).to_string(), "The extension 'a.b' cannot be installed because it was not found.");
+}
