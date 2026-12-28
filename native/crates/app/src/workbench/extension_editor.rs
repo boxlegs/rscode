@@ -42,6 +42,7 @@ pub struct ExtensionEditor {
     /// The gallery entry the editor was opened with, kept for an extension that is not installed.
     pub gallery: Option<GalleryExtension>,
     install_allowed: (bool, bool),
+    auto_update_allowed: bool,
     not_allowed_reason: Option<gpui::SharedString>,
     pub tab: Tab,
     readme: Markdown,
@@ -90,7 +91,8 @@ impl Workbench {
         } else {
             let document = TextDocument::from_text(EXTENSION_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
             self.extension_editors.retain(|editor| editor.path != path);
-            self.extension_editors.push(ExtensionEditor { not_allowed_reason: Self::not_allowed_reason(&self.extensions_viewlet.allowed, &extension), install_allowed: self.editor_install_allowed(&extension), id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
+            let (install_allowed, auto_update_allowed) = self.editor_install_allowed(&extension);
+            self.extension_editors.push(ExtensionEditor { not_allowed_reason: Self::not_allowed_reason(&self.extensions_viewlet.allowed, &extension), install_allowed, auto_update_allowed, id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
             self.editors.open(document, preview);
         }
         self.editors_changed(cx);
@@ -117,11 +119,18 @@ impl Workbench {
         .detach();
     }
 
-    fn editor_install_allowed(&self, extension: &Extension) -> (bool, bool) {
+    fn editor_install_allowed(&self, extension: &Extension) -> ((bool, bool), bool) {
         let allowed = &self.extensions_viewlet.allowed;
         match &extension.local {
-            Some(local) => (allowed.local(local).is_ok(), false),
-            None => Self::extension_allowed(allowed, extension),
+            Some(local) => {
+                let permitted = allowed.local(local).is_ok();
+                ((permitted, false), permitted)
+            }
+            None => {
+                let install = Self::extension_allowed(allowed, extension);
+                let auto_update = extension.gallery.as_ref().map_or(install.0, |gallery| allowed.gallery(gallery).is_ok());
+                (install, auto_update)
+            }
         }
     }
 
@@ -156,7 +165,9 @@ impl Workbench {
         for index in 0..self.extension_editors.len() {
             if let Some(extension) = self.editor_extension(&self.extension_editors[index]) {
                 self.extension_editors[index].not_allowed_reason = Self::not_allowed_reason(&self.extensions_viewlet.allowed, &extension);
-                self.extension_editors[index].install_allowed = self.editor_install_allowed(&extension);
+                let permissions = self.editor_install_allowed(&extension);
+                let editor = &mut self.extension_editors[index];
+                (editor.install_allowed, editor.auto_update_allowed) = permissions;
             }
         }
         self.refresh_extension_changelogs();
@@ -344,7 +355,7 @@ impl Workbench {
             finish_selection();
             return div().flex_1();
         };
-        let header = self.extension_editor_header(surface, &extension, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
+        let header = self.extension_editor_header(surface, &extension, editor.auto_update_allowed, cx).relative().child(super::panel::size_tracker(editor.header_bounds.clone()));
         let manifest = extension.local.as_ref().map(|local| local.description.clone());
         let has_changelog = editor.has_local_changelog || extension.gallery.as_ref().is_some_and(|gallery| gallery.changelog.is_some());
         let mut tabs = vec![(Tab::Details, localize_key(Some("vs/workbench/contrib/extensions/browser/extensionEditor#details"), "Details"))];
@@ -416,7 +427,7 @@ impl Workbench {
         .size_full()
     }
 
-    fn extension_editor_header(&self, surface: TextSurface, extension: &Extension, cx: &mut Context<Self>) -> Div {
+    fn extension_editor_header(&self, surface: TextSurface, extension: &Extension, auto_update_allowed: bool, cx: &mut Context<Self>) -> Div {
         let description_color = self.foreground_or("foreground");
         let mut title = div().flex().items_center().child(self.extension_selectable(surface, div().text_size(px(26.)).line_height(px(30.)).font_weight(FontWeight::SEMIBOLD).whitespace_nowrap(), extension.display_name().to_owned(), "\n"));
         let mut subtitle = div().pt(px(6.)).line_height(px(20.)).flex().flex_wrap().items_center();
@@ -451,7 +462,7 @@ impl Workbench {
             actions = actions.child(self.extension_button(button, 22., cx).mr(px(6.)));
         }
         // `ToggleAutoUpdateForExtensionAction.update`: not for built-ins, nor for a disabled one while auto update is on.
-        if !extension.is_builtin() && extension.install_allowed.0 && !(self.auto_update_on() && !extension.enablement.is_enabled()) {
+        if !extension.is_builtin() && auto_update_allowed && !(self.auto_update_on() && !extension.enablement.is_enabled()) {
             let checked = self.is_auto_update_enabled_for(extension);
             let id = extension.identifier().id;
             let checkbox = div().id("extension-auto-update");

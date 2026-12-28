@@ -638,33 +638,32 @@ impl Stores {
             let client = self.client(store);
             match client.installable(id, version, pre_release) {
                 // `canInstall`: the store of any kind answers an extension the allowed list refuses.
-                Ok(extension) => match self.allowed.gallery(&extension) {
-                    Ok(()) => return Ok(extension),
-                    Err(reason) => {
-                        // A gallery picks a version the list allows (`Gallery::is_valid_version`). A Zed or a static
-                        // store answers its newest one: it is asked for a release when the list refuses its
-                        // pre-release, and for the versions the list names when it names others. A store answers an
-                        // exact version of either kind, so the kind that was asked for is checked here.
-                        if version.is_none() {
-                            use crate::allowed_extensions::NotAllowed;
-                            let fits = |extension: &GalleryExtension| (pre_release || !extension.is_pre_release_version) && self.allowed.gallery(extension).is_ok();
-                            let found = match &reason {
-                                NotAllowed::PreRelease | NotAllowed::PublisherPreRelease(_) if pre_release => client.installable(id, None, false).ok().filter(|extension| fits(extension)),
-                                NotAllowed::Version(_) => self.allowed.listed_versions(id).iter().filter_map(|listed| client.installable(id, Some(listed), pre_release).ok()).find(|extension| fits(extension)),
-                                _ => None,
-                            };
-                            if let Some(extension) = found {
-                                return Ok(extension);
-                            }
-                        }
-                        // A later store may have a version the list allows.
-                        last_error = Some(vscode::InstallError::NotAllowed(reason).into());
-                    }
+                Ok(extension) => match self.allowed_version(&client, extension, version.is_some(), pre_release) {
+                    Ok(extension) => return Ok(extension),
+                    Err(reason) => last_error = Some(vscode::InstallError::NotAllowed(reason).into()),
                 },
                 Err(error) => last_error = Some(error),
             }
         }
         Err(last_error.unwrap_or_else(|| anyhow::anyhow!("The extension '{id}' cannot be installed because it was not found.")))
+    }
+
+    fn allowed_version(&self, client: &Client, extension: GalleryExtension, exact: bool, pre_release: bool) -> Result<GalleryExtension, crate::allowed_extensions::NotAllowed> {
+        let Err(reason) = self.allowed.gallery(&extension) else { return Ok(extension) };
+        if !exact {
+            let id = &extension.id;
+            use crate::allowed_extensions::NotAllowed;
+            let fits = |extension: &GalleryExtension| (pre_release || !extension.is_pre_release_version) && self.allowed.gallery(extension).is_ok();
+            let found = match &reason {
+                NotAllowed::PreRelease | NotAllowed::PublisherPreRelease(_) if pre_release => client.installable(id, None, false).ok().filter(|extension| fits(extension)),
+                NotAllowed::Version(_) => self.allowed.listed_versions(id).iter().filter_map(|listed| client.installable(id, Some(listed), pre_release).ok()).find(|extension| fits(extension)),
+                _ => None,
+            };
+            if let Some(extension) = found {
+                return Ok(extension);
+            }
+        }
+        Err(reason)
     }
 
     /// `getAllDepsAndPackExtensions` in `store`, else in the first enabled store: what an install brings along.
@@ -673,13 +672,17 @@ impl Stores {
             return Ok(Vec::new());
         }
         let store = self.stores_for(id, store)?[0];
-        let found = self.client(store).dependencies(id, dependencies, pack, installed, pre_release)?;
+        let client = self.client(store);
+        let found = client.dependencies(id, dependencies, pack, installed, pre_release)?;
         let required = dependencies.iter().chain(found.iter().flat_map(|extension| &extension.dependencies))
             .map(|id| id.to_ascii_lowercase()).collect::<std::collections::HashSet<_>>();
-        found.into_iter().filter_map(|extension| match self.allowed.gallery(&extension) {
-            Ok(()) => Some(Ok(extension)),
-            Err(reason) if required.contains(&extension.id.to_ascii_lowercase()) => Some(Err(vscode::InstallError::NotAllowed(reason).into())),
-            Err(_) => None,
+        found.into_iter().filter_map(|extension| {
+            let is_required = required.contains(&extension.id.to_ascii_lowercase());
+            match self.allowed_version(&client, extension, store.kind != StoreKind::Zed, pre_release) {
+                Ok(extension) => Some(Ok(extension)),
+                Err(reason) if is_required => Some(Err(vscode::InstallError::NotAllowed(reason).into())),
+                Err(_) => None,
+            }
         }).collect()
     }
 

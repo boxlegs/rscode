@@ -87,7 +87,7 @@ impl std::fmt::Display for NotAllowed {
 pub const CANNOT_INSTALL: &str = "This extension cannot be installed because {0}";
 
 #[derive(Debug, Default)]
-struct List {
+pub(crate) struct List {
     /// `allowedExtensionsConfigValue`: the entries by lower-case key, `None` when every extension is allowed.
     entries: Option<Map<String, Value>>,
     /// product.json `extensionPublisherOrgs`, lower-case.
@@ -99,9 +99,13 @@ struct List {
 pub struct AllowedExtensions(Arc<RwLock<Arc<List>>>);
 
 impl AllowedExtensions {
-    /// Use the same platform before fetching dependencies, at install and on the next scan.
+    pub(crate) fn commit_checked<T>(&self, commit: impl FnOnce(&List) -> T) -> T {
+        let list = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        commit(&list)
+    }
+
     pub fn vsix(&self, id: &str, manifest: &Value) -> Result<(), NotAllowed> {
-        self.is_allowed(&Candidate { id, version: manifest["version"].as_str(), target_platform: Some(manifest["__metadata"]["targetPlatform"].as_str().unwrap_or(UNDEFINED)), ..Default::default() })
+        self.list().vsix(id, manifest)
     }
 
     /// The list of the setting's `value` (the policy's when there is one); `publisher_orgs` is product.json
@@ -182,6 +186,29 @@ impl AllowedExtensions {
         self.is_allowed(&Candidate { id, publisher_display_name, ..Candidate::default() })
     }
 
+    pub fn gallery(&self, extension: &GalleryExtension) -> Result<(), NotAllowed> {
+        self.list().gallery(extension)
+    }
+
+    pub fn waives_publisher_consent(&self, extension: &GalleryExtension) -> bool {
+        self.list().waives_publisher_consent(extension)
+    }
+
+    pub fn local(&self, extension: &ScannedExtension) -> Result<(), NotAllowed> {
+        self.list().local(extension)
+    }
+}
+
+impl List {
+    fn is_allowed(&self, candidate: &Candidate) -> Result<(), NotAllowed> {
+        AllowedExtensions::check(self, candidate)
+    }
+
+    /// Use the same platform before fetching dependencies, at install and on the next scan.
+    pub fn vsix(&self, id: &str, manifest: &Value) -> Result<(), NotAllowed> {
+        self.is_allowed(&Candidate { id, version: manifest["version"].as_str(), target_platform: Some(manifest["__metadata"]["targetPlatform"].as_str().unwrap_or(UNDEFINED)), ..Default::default() })
+    }
+
     /// `isAllowed(gallery)`: this version of a store's extension.
     pub fn gallery(&self, extension: &GalleryExtension) -> Result<(), NotAllowed> {
         self.is_allowed(&Self::gallery_candidate(extension))
@@ -189,8 +216,7 @@ impl AllowedExtensions {
 
     /// Both conditions must hold on the same policy snapshot, even during a settings change.
     pub fn waives_publisher_consent(&self, extension: &GalleryExtension) -> bool {
-        let list = self.list();
-        extension.publisher_authority.is_none() && list.entries.is_some() && Self::check(&list, &Self::gallery_candidate(extension)).is_ok()
+        extension.publisher_authority.is_none() && self.entries.is_some() && self.gallery(extension).is_ok()
     }
 
     fn gallery_candidate(extension: &GalleryExtension) -> Candidate<'_> {

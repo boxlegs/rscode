@@ -677,7 +677,7 @@ impl Workbench {
         let removed: Vec<_> = self.local_extensions_where(|local| added.iter().any(|id| id.eq_ignore_ascii_case(&local.id)))
             .into_iter().filter(|extension| !extension.enablement.is_enabled()).map(|extension| extension.identifier().id).collect();
         if !removed.is_empty() {
-            drop(self.run_extension_jobs(vec![Job::Delta(Vec::new(), removed)], None, cx, |error| error));
+            drop(self.run_enablement_delta(Vec::new(), removed, cx));
         }
     }
 

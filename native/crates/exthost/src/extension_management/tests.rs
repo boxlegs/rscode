@@ -340,3 +340,43 @@ fn allowed_stable_vsix_ignores_embedded_preview_metadata() {
     let local = fixture.extensions.scan().unwrap().pop().unwrap();
     assert!(fixture.extensions.allowed.local(&local).is_ok());
 }
+
+#[test]
+fn expired_waiver_during_extraction_preserves_the_profile() {
+    let fixture = Fixture::new("expired-waiver-commit");
+    let user = &fixture.extensions;
+    let gallery = GalleryExtension { id: "port.sample".into(), version: "1.1.0".into(), target_platform: "universal", ..Default::default() };
+    for update in [false, true] {
+        if update {
+            user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+        }
+        let before = std::fs::read(&user.extensions_file).ok();
+        user.allowed.set(Some(&json!({"port":true})));
+        assert!(user.allowed.waives_publisher_consent(&gallery));
+        let (archive, manifest) = read_vsix(&fixture.vsix("1.1.0", "^1.80.0")).unwrap();
+        let error = user.install(&manifest, Some(&gallery), true, |temp| {
+            archive.extract("extension", temp)?;
+            user.allowed.set(None);
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.to_string(), EXPIRED_WAIVER);
+        assert_eq!(std::fs::read(&user.extensions_file).ok(), before);
+        assert!(!user.folder.join("port.sample-1.1.0").exists());
+        if update {
+            assert_eq!(user.scan().unwrap()[0].location, user.folder.join("port.sample-1.0.0"));
+        }
+    }
+}
+
+#[test]
+fn refused_replacement_keeps_the_permitted_running_version() {
+    let fixture = Fixture::new("refused-replacement");
+    let old = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let new = fixture.extensions.install_vsix(&fixture.vsix("1.1.0", "^1.80.0")).unwrap();
+    let mut window = WindowExtensions { builtins: Vec::new(), running: vec![old.clone()], user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    window.user.allowed.set(Some(&json!({"port.sample":["1.0.0"]})));
+    assert!(window.apply_delta(&mut Session::new(host), vec![new], vec!["port.sample".into()], true).is_err());
+    assert_eq!(window.running.len(), 1);
+    assert_eq!(window.running[0].location, old.location);
+}

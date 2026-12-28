@@ -600,7 +600,9 @@ impl Registry {
         let snapshot = self.snapshot(true)?;
         let entry = snapshot.catalog.entry(&row.id).context("Extension removed")?;
         let release = self.select(entry, Some(&row.version), true, true).context("Release removed")?;
-        ensure!(self.row(&snapshot, entry, release) == *row, "Registry release changed");
+        let mut current = self.row(&snapshot, entry, release);
+        current.has_pre_release_version = row.has_pre_release_version;
+        ensure!(current == *row, "Registry release changed");
         let mut response = get(&release.url, None, VSIX_LIMIT)?;
         ensure!(response.status() == 200, "Package returned {}", response.status());
         let bytes = response.body_mut().with_config().limit(VSIX_LIMIT).read_to_vec()?;

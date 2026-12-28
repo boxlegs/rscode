@@ -59,6 +59,9 @@ fn signed_registry_search_install_restart_and_update() {
         |id: &str| json!({"id":id,"displayName":id,"categories":["Themes"],"description":"theme","readme":"README","changelog":"changes","versions":[release("1.0.0",&v1)]});
     let mut payload = catalog(1);
     payload["extensions"] = json!([entry("p.theme"), entry("p.dep"), entry("p.pack")]);
+    let mut preview = release("1.1.0-rc.1", &package("1.1.0-rc.1"));
+    preview["preRelease"] = json!(true);
+    payload["extensions"][0]["versions"].as_array_mut().unwrap().push(preview);
     let index = Arc::new(Mutex::new(sign(&signer, &payload)));
     let server = index.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -110,7 +113,10 @@ fn signed_registry_search_install_restart_and_update() {
     assert!(stores.dependencies_and_packs(Some("local"), &row.id, &["p.missing".into()], &[], &[], false).is_err());
     let root = std::env::temp_dir().join(format!("static-install-{}", getrandom::u64().unwrap()));
     let user = UserExtensions::new(root.join("extensions"), "1.151.0");
+    assert!(row.has_pre_release_version);
+    stores.allowed().set(Some(&json!({"p.theme":"stable"})));
     let path = stores.download(&row, Operation::Install, &root, false).unwrap();
+    stores.allowed().set(None);
     user.install_gallery(&path, &row).unwrap();
     fs::write(&path, b"tampered").unwrap();
     assert!(user.install_gallery(&path, &row).is_err());

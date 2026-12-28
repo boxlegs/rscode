@@ -606,3 +606,13 @@ fn zed_skips_only_optional_disallowed_members() {
     assert!(resolve(&[], &members).unwrap().is_empty());
     assert!(resolve(&members, &[]).unwrap_err().to_string().contains("allowed list"));
 }
+
+#[test]
+fn zed_dependencies_select_listed_versions_and_skip_refused_pack_members() {
+    let (url, _) = serve_zed(vec![zed_row("toml", "1.1.0", &["grammars"], None), zed_row("toml", "1.2.0", &["grammars"], None), zed_row("other", "1.0.0", &["grammars"], None)], Vec::new());
+    let list = AllowedExtensions::new(Some(&json!({"zed.root": true, "zed.toml": ["1.1.0"]})), &[]);
+    let stores = Stores::new(vec![zed_store(&url)], VERSION).with_allowed(list);
+    let found = stores.dependencies_and_packs(Some("zed-local"), "zed.root", &["zed.toml".into()], &["zed.other".into()], &[], false).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].id.as_str(), found[0].version.as_str()), ("zed.toml", "1.1.0"));
+}

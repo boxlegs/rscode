@@ -1415,6 +1415,10 @@ impl Workbench {
         if to_add.is_empty() && to_remove.is_empty() {
             return Outcome::done();
         }
+        self.run_enablement_delta(to_add, to_remove, cx)
+    }
+
+    pub(super) fn run_enablement_delta(&mut self, to_add: Vec<ScannedExtension>, to_remove: Vec<String>, cx: &mut Context<Self>) -> Outcome {
         let removed = to_remove.clone();
         let outcome = self.run_extension_jobs(vec![Job::Delta(to_add, to_remove)], None, cx, |error| error);
         if removed.is_empty() {

@@ -668,7 +668,17 @@ fn gallery_dispatch_stops_when_the_host_changes(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn denied_while_addition_is_pending_removes_only_once(cx: &mut TestAppContext) {
-    let (fixture, workbench, cx) = workbench_on_gallery("allowed-add-reply", &[], cx);
+    pending_addition_removal(cx, false);
+}
+
+#[gpui::test]
+fn reallowed_during_compensating_removal_starts_again(cx: &mut TestAppContext) {
+    pending_addition_removal(cx, true);
+}
+
+fn pending_addition_removal(cx: &mut TestAppContext, reallow: bool) {
+    let name = if reallow { "allowed-compensation" } else { "allowed-add-reply" };
+    let (fixture, workbench, cx) = workbench_on_gallery(name, &[], cx);
     let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
     user.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
     workbench.update(cx, |workbench, cx| {
@@ -687,6 +697,14 @@ fn denied_while_addition_is_pending_removes_only_once(cx: &mut TestAppContext) {
     let (Job::Delta(start, stop), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("removal") };
     assert!(start.is_empty());
     assert_eq!(stop, ["a.root"]);
+    if reallow {
+        workbench.update(cx, |workbench, cx| set_allowed(workbench, json!("*"), cx));
+        assert!(sent_deltas(&fixture.messages).is_empty());
+        reply.send(Ok(Vec::new())).unwrap();
+        cx.run_until_parked();
+        assert_eq!(sent_deltas(&fixture.messages), [(vec!["a.root".to_owned()], Vec::new())]);
+        return;
+    }
     reply.send(Ok(add)).unwrap();
     cx.run_until_parked();
     assert!(sent_deltas(&fixture.messages).is_empty(), "already activated, waiting for restart");
@@ -739,9 +757,16 @@ fn allowed_status_in_the_list_and_editor_tracks_installation(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     workbench.update_in(cx, |workbench, window, cx| {
-        workbench.extensions_viewlet.set_allowed(Some(&json!({"b": true})));
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"a.root": ["2.0.0"]})));
         workbench.refresh_extensions_views(cx);
         workbench.open_extension_editor(workbench.extensions_viewlet.panes[0].extensions[0].clone(), false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("extension-auto-update").is_none());
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.extensions_viewlet.panes[0].extensions[0].install_allowed.0);
+        workbench.extensions_viewlet.set_allowed(Some(&json!({"b": true})));
+        workbench.refresh_extensions_views(cx);
     });
     for action in ["cannot be installed", "is disabled"] {
         cx.run_until_parked();
