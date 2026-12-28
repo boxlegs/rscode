@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::allowed_extensions::AllowedExtensions;
 use crate::scan::ScannedExtension;
-use vscode::Gallery;
+use vscode::{Gallery, InstallError};
 
 pub(crate) mod static_registry;
 pub use static_registry::{PageSnapshot, RegistryPackage};
@@ -543,8 +543,8 @@ impl Stores {
     pub fn install_store(&self, id: &str, installed: Option<&ScannedExtension>, requested: Option<&str>) -> anyhow::Result<Option<String>> {
         match installed.map(|extension| self.installed_store(extension)) {
             Some(InstalledStore::Enabled(store)) => Ok(Some(store.id.clone())),
-            Some(InstalledStore::Disabled(store)) => bail!("The extension '{id}' cannot be installed because its store '{}' is disabled.", store.name),
-            Some(InstalledStore::Removed(store)) => bail!("The extension '{id}' cannot be installed because its store '{store}' was removed."),
+            Some(InstalledStore::Disabled(store)) => bail!(InstallError::StoreDisabled(id.into(), store.name.clone())),
+            Some(InstalledStore::Removed(store)) => bail!(InstallError::StoreRemoved(id.into(), store)),
             Some(InstalledStore::None) | None => Ok(requested.map(str::to_owned)),
         }
     }
@@ -553,8 +553,8 @@ impl Stores {
     fn enabled_store(&self, extension: &str, id: &str) -> anyhow::Result<&Store> {
         match self.get(id) {
             Some(store) if store.enabled => Ok(store),
-            Some(store) => bail!("The extension '{extension}' cannot be installed because its store '{}' is disabled.", store.name),
-            None => bail!("The extension '{extension}' cannot be installed because its store '{id}' was removed."),
+            Some(store) => bail!(InstallError::StoreDisabled(extension.into(), store.name.clone())),
+            None => bail!(InstallError::StoreRemoved(extension.into(), id.into())),
         }
     }
 
@@ -565,7 +565,7 @@ impl Stores {
             None => self.enabled().collect(),
         };
         if stores.is_empty() {
-            bail!("The extension '{extension}' cannot be installed because no extension store is enabled. Enable one in Extensions: Manage Stores...");
+            bail!(InstallError::NoStore(extension.into()));
         }
         Ok(stores)
     }
@@ -653,7 +653,7 @@ impl Stores {
                 Err(error) => last_error = Some(error),
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("The extension '{id}' cannot be installed because it was not found.")))
+        Err(last_error.unwrap_or_else(|| InstallError::NotFound(id.into(), None).into()))
     }
 
     fn allowed_version(&self, client: &Client, extension: GalleryExtension, exact: bool, pre_release: bool) -> Result<GalleryExtension, crate::allowed_extensions::NotAllowed> {
@@ -760,10 +760,10 @@ impl Stores {
                         && (!store.enabled
                             || store.publisher_authority() != extension.publisher_authority)) =>
             {
-                bail!("The source of '{}' changed or was disabled.", extension.id)
+                bail!(InstallError::SourceChanged(extension.id.clone()))
             }
             Some(store) => Ok(self.client(store)),
-            None => bail!("The store '{}' of '{}' was removed.", extension.store, extension.id),
+            None => bail!(InstallError::StoreRemoved(extension.id.clone(), extension.store.clone())),
         }
     }
 
