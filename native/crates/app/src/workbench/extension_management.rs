@@ -630,7 +630,7 @@ impl Workbench {
                             anyhow::Ok(workbench.host.run_extensions(Job::InstallGallery { path, gallery: Box::new(extension.clone()), waived_by_list }))
                         })??;
                     };
-                    match reply.await.unwrap_or_else(|_| Err("The extension host is not running.".into())) {
+                    match reply.await.unwrap_or_else(|_| Err(host_not_running())) {
                         Ok(running) => workbench.update(cx, |workbench, cx| {
                             check_host(workbench)?;
                             workbench.apply_extension_reply(running, cx);
@@ -689,7 +689,7 @@ impl Workbench {
         cx.spawn(async move |workbench, cx| {
             let mut result = Ok(Value::Null);
             for reply in replies {
-                let reply = reply.await.unwrap_or_else(|_| Err(crate::nls::localize_args("rscode/workbench/extensions#hostNotRunning", "The extension host is not running.", &[])));
+                let reply = reply.await.unwrap_or_else(|_| Err(host_not_running()));
                 let updated = workbench.update(cx, |workbench, cx| {
                     match reply {
                         Ok(running) => workbench.apply_extension_reply(running, cx),
@@ -999,3 +999,7 @@ fn id_and_version_splits_a_version_suffix() {
 
 #[cfg(test)]
 mod tests;
+
+fn host_not_running() -> String {
+    crate::nls::localize_args("rscode/workbench/extensions#hostNotRunning", "The extension host is not running.", &[])
+}
