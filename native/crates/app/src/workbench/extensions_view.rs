@@ -1351,14 +1351,18 @@ impl Workbench {
     /// `setEnablement` and the extension service's delta: enabled extensions start, disabled ones stop unless they
     /// already activated.
     pub(crate) fn set_extension_enablement(&mut self, ids: &[String], state: EnablementState, cx: &mut Context<Self>) -> Outcome {
+        self.set_enablement_for_ids(ids, state, false, cx)
+    }
+
+    fn set_enablement_for_ids(&mut self, ids: &[String], state: EnablementState, skip_unchangeable: bool, cx: &mut Context<Self>) -> Outcome {
         let viewlet = &self.extensions_viewlet;
         let virtual_workspace = self.virtual_workspace_configuration();
         let inputs = enablement_inputs(&viewlet.installed, &viewlet.disabled_in_env, viewlet.disable_all_in_env, &viewlet.development, viewlet.bisect.as_ref(), virtual_workspace.as_ref(), &viewlet.disallowed);
-        let changed: Result<Vec<usize>, String> = {
+        let mut changed = false;
+        let result = {
             let mut profile = self.profile_storage.lock().unwrap();
             let mut workspace = self.workspace_storage.lock().unwrap();
             let mut enablement = Enablement { profile: &mut profile, workspace: self.folder.is_some().then_some(&mut *workspace), virtual_workspace: virtual_workspace.is_some() };
-            let mut changed = Vec::new();
             let mut result = Ok(());
             for id in ids {
                 let Some(index) = viewlet.installed.iter().position(|extension| extension.id.eq_ignore_ascii_case(id)) else {
@@ -1366,26 +1370,23 @@ impl Workbench {
                     break;
                 };
                 match enablement.set_enablement(&inputs, index, state) {
-                    Ok(indexes) => changed.extend(indexes),
+                    Ok(indexes) => changed |= !indexes.is_empty(),
+                    // Validation covers the entire pack and its dependencies before any target changes.
+                    Err(_) if skip_unchangeable => continue,
                     Err(error) => {
                         result = Err(error);
                         break;
                     }
                 }
             }
-            result.map(|()| changed)
+            result
         };
-        let changed = match changed {
-            Ok(changed) => changed,
-            Err(error) => {
-                self.notify_error(error.clone());
-                return Outcome::error(error);
-            }
-        };
-        if changed.is_empty() {
-            return Outcome::done();
+        let outcome = if changed { self.apply_enablement(cx) } else { Outcome::done() };
+        if let Err(error) = result {
+            self.notify_error(error.clone());
+            return Outcome::error(error);
         }
-        self.apply_enablement(cx)
+        outcome
     }
 
     /// `onDidChangeAllowedExtensionsConfigValue`: the setting or its policy changed. extensionEnablementService.ts
@@ -1468,8 +1469,8 @@ impl Workbench {
     }
 
     fn set_all_enablement(&mut self, state: EnablementState, cx: &mut Context<Self>) -> Outcome {
-        let ids: Vec<String> = self.local_extensions().iter().filter(|extension| !extension.is_builtin() && !extension.is_language_pack()).map(|extension| extension.identifier().id).filter(|id| self.can_change_enablement(id)).collect();
-        self.set_extension_enablement(&ids, state, cx)
+        let ids: Vec<String> = self.local_extensions().iter().filter(|extension| !extension.is_builtin() && !extension.is_language_pack()).map(|extension| extension.identifier().id).collect();
+        self.set_enablement_for_ids(&ids, state, true, cx)
     }
 
     /// `extensionsWorkbenchService.outdated`.

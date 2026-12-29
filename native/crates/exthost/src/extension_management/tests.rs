@@ -36,6 +36,17 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn rebuilding_a_missing_profile_preserves_an_install_published_since_the_scan() {
+    let fixture = Fixture::new("profile-published");
+    let user = &fixture.extensions;
+    assert!(!user.extensions_file.exists());
+    user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let published = std::fs::read(&user.extensions_file).unwrap();
+    user.initialize_profile(true).unwrap();
+    assert_eq!(std::fs::read(&user.extensions_file).unwrap(), published);
+}
+
+#[test]
 fn installs_a_vsix_into_the_profile() {
     let fixture = Fixture::new("install");
     let installed = fixture.extensions.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();

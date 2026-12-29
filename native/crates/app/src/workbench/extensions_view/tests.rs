@@ -267,3 +267,51 @@ fn the_allowed_list_disables_user_extensions_at_startup() {
     assert!(disabled(json!({ "test": true, "test.one": ["1.0.0"] })).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui::test]
+fn enable_all_skips_a_pack_with_a_denied_member_and_starts_other_extensions(cx: &mut gpui::TestAppContext) {
+    let extension = |name: &str, pack: &[&str]| ScannedExtension {
+        id: format!("test.{name}"),
+        location: name.into(),
+        description: Arc::new(json!({"name": name, "publisher": "test", "version": "1.0.0", "extensionPack": pack})),
+    };
+    let p = extension("p", &["test.q"]);
+    let q = extension("q", &[]);
+    let r = extension("r", &[]);
+    for (installed, explicit) in [
+        (vec![r.clone(), p.clone(), q.clone()], false),
+        (vec![p.clone(), q.clone(), r.clone()], false),
+        (vec![r, p, q], true),
+    ] {
+        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (sender, messages) = std::sync::mpsc::channel();
+        let (workbench, cx) = cx.add_window_view(|_, cx| {
+            Workbench::new(theme, app_root, None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(sender), cx)
+        });
+        workbench.update(cx, |workbench, cx| {
+            workbench.extensions_viewlet.builtins = installed;
+            workbench.rescan_installed_extensions();
+            workbench.extensions_viewlet.set_allowed(Some(&json!({"test.q": false, "*": true})));
+            let ids = ["test.r".to_owned(), "test.p".to_owned()];
+            drop(workbench.set_all_enablement(EnablementState::DisabledGlobally, cx));
+            let root = workbench.find_extension("test.r").unwrap().identifier();
+            assert!(workbench.is_disabled_globally(&root));
+            let outcome = if explicit {
+                workbench.set_extension_enablement(&ids, EnablementState::EnabledGlobally, cx)
+            } else {
+                workbench.set_all_enablement(EnablementState::EnabledGlobally, cx)
+            };
+            assert_eq!(matches!(outcome, Outcome::Ready(Err(_))), explicit);
+            assert!(!workbench.is_disabled_globally(&root));
+            assert!(workbench.is_disabled_globally(&workbench.find_extension("test.p").unwrap().identifier()));
+        });
+        let (Job::Delta(add, remove), reply) = messages.try_iter().find_map(|message| message.extensions).expect("start test.r") else { panic!("expected a delta") };
+        assert_eq!(add.iter().map(|extension| extension.id.as_str()).collect::<Vec<_>>(), ["test.r"]);
+        assert!(remove.is_empty());
+        reply.send(Ok(add)).unwrap();
+        cx.run_until_parked();
+        workbench.read_with(cx, |workbench, _| assert!(workbench.find_extension("test.r").unwrap().running));
+    }
+}

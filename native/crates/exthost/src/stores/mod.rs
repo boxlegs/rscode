@@ -637,7 +637,7 @@ impl Stores {
 
     /// `installable_extension` in `store`, else in the first enabled store that has the extension.
     pub fn installable_extension(&self, id: &str, version: Option<&str>, pre_release: bool, store: Option<&str>) -> anyhow::Result<GalleryExtension> {
-        let mut last_error = None;
+        let mut last_error: Option<anyhow::Error> = None;
         let skip_zed = store.is_none() && zed::zed_id(id).is_none();
         for store in self.stores_for(id, store)? {
             if skip_zed && store.kind == StoreKind::Zed {
@@ -650,7 +650,11 @@ impl Stores {
                     Ok(extension) => return Ok(extension),
                     Err(reason) => last_error = Some(vscode::InstallError::NotAllowed(reason).into()),
                 },
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if !matches!(last_error.as_ref().and_then(|error| error.downcast_ref::<InstallError>()), Some(InstallError::NotAllowed(_))) {
+                        last_error = Some(error);
+                    }
+                }
             }
         }
         Err(last_error.unwrap_or_else(|| InstallError::NotFound(id.into(), None).into()))

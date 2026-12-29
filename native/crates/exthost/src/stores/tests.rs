@@ -280,6 +280,25 @@ fn a_store_that_fails_leaves_the_others_standing() {
 }
 
 #[test]
+fn a_later_store_can_satisfy_but_not_hide_a_policy_refusal() {
+    let first = serve_gallery(entries(&["pub.ext"]));
+    let mut allowed = gallery_entry("pub.ext", &[], &[]);
+    for version in allowed["versions"].as_array_mut().unwrap() {
+        version["version"] = json!("9.0.0");
+    }
+    let list = AllowedExtensions::new(Some(&json!({"pub.ext": false})), &[]);
+    let stores = |second: &str| Stores::new(vec![vscode_store("first", &first), vscode_store("second", second)], VERSION).with_allowed(list.clone());
+    let missing = serve_gallery(Vec::new());
+    let error = stores(&missing).installable_extension("pub.ext", None, false, None).unwrap_err();
+    assert!(matches!(error.downcast_ref::<InstallError>(), Some(InstallError::NotAllowed(_))), "{error:#}");
+    list.set(Some(&json!({"pub.ext": ["9.0.0"]})));
+    let second = serve_gallery(vec![("pub.ext".into(), allowed)]);
+    let found = stores(&second).installable_extension("pub.ext", None, false, None).unwrap();
+    assert_eq!(found.store, "second");
+    assert_eq!(found.version, "9.0.0");
+}
+
+#[test]
 fn ids_resolve_in_the_stores_in_their_order() {
     let (first, first_requests) = serve_logged_gallery(entries(&["a.html"]));
     let second = serve_gallery(entries(&["a.html", "a.toml"]));

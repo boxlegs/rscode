@@ -523,7 +523,16 @@ impl UserExtensions {
             entries.push(profile_entry(&extension.id.to_lowercase(), &version, &child.path(), metadata));
         }
         if persist && self.folder.is_dir() {
-            self.write_profile(&self.default_profile_file(), &entries)?;
+            // An install may have published its profile since the scan found it missing.
+            let file = self.default_profile_file();
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+                Ok(mut profile) => {
+                    use std::io::Write;
+                    profile.write_all(&serde_json::to_vec(&entries)?)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(entries)
     }
