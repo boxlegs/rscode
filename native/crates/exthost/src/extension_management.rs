@@ -81,13 +81,36 @@ struct PendingInstall {
     waiver: Option<GalleryExtension>,
 }
 
+#[derive(Debug)]
+struct ProfileChange {
+    file: PathBuf,
+    entry: Value,
+    replaced: Vec<Value>,
+}
+
+impl ProfileChange {
+    fn restore(&self, user: &UserExtensions, old: &ScannedExtension) -> anyhow::Result<()> {
+        let Some(previous) = self.replaced.iter().find(|entry| user.entry_location(entry) == old.location) else { return Ok(()) };
+        // A later install or uninstall owns the profile if our exact entry is gone.
+        if !self.file.try_exists()? { return Ok(()) }
+        let mut profile = user.read_profile_inner(&self.file, false)?;
+        let Some(current) = profile.iter_mut().find(|entry| **entry == self.entry) else { return Ok(()) };
+        current.clone_from(previous);
+        user.publish_profile(&self.file, &profile, |temp| Ok(std::fs::rename(temp, &self.file)?))?;
+        if old.location.starts_with(&user.folder) && let Some(key) = old.location.file_name().and_then(|name| name.to_str()) {
+            user.unset_for_removal(key)?;
+        }
+        user.set_for_removal(std::slice::from_ref(&self.entry))
+    }
+}
+
 impl PendingInstall {
-    fn commit(mut self, user: &UserExtensions) -> anyhow::Result<ScannedExtension> {
+    fn commit(mut self, user: &UserExtensions) -> anyhow::Result<(ScannedExtension, ProfileChange)> {
         let mut removed_obsolete = false;
         let result = self.check_admission(user).and_then(|()| {
             removed_obsolete = user.unset_for_removal(&self.key)?;
             let file = self.file.clone();
-            user.add_to_profile(&file, self.entry.take(), |temp| {
+            user.add_to_profile(&file, self.entry.clone(), |temp| {
                 user.allowed.publish_checked(|policy| {
                     self.check_admission_with(policy)?;
                     let destination = &self.extension.location;
@@ -124,7 +147,7 @@ impl PendingInstall {
             let _ = std::fs::remove_dir_all(backup);
         }
         marked?;
-        Ok(self.extension)
+        Ok((self.extension, ProfileChange { file: self.file, entry: self.entry, replaced }))
     }
 
     fn check_admission(&self, user: &UserExtensions) -> anyhow::Result<()> {
@@ -191,7 +214,7 @@ impl UserExtensions {
     /// `install(vsix)`: checks the engine, extracts into `<publisher>.<name>-<version>` and adds it to the profile,
     /// replacing other versions. Returns the installed extension as the host gets it.
     pub fn install_vsix(&self, vsix: &Path) -> anyhow::Result<ScannedExtension> {
-        self.prepare_vsix(vsix)?.commit(self)
+        self.prepare_vsix(vsix)?.commit(self).map(|(extension, _)| extension)
     }
 
     fn prepare_vsix(&self, vsix: &Path) -> anyhow::Result<PendingInstall> {
@@ -202,7 +225,7 @@ impl UserExtensions {
     /// An extension folder of another editor (port feature, the settings import): copied as a VSIX is extracted,
     /// without that editor's `__metadata`.
     pub fn install_folder(&self, folder: &Path) -> anyhow::Result<ScannedExtension> {
-        self.prepare_folder(folder)?.commit(self)
+        self.prepare_folder(folder)?.commit(self).map(|(extension, _)| extension)
     }
 
     fn prepare_folder(&self, folder: &Path) -> anyhow::Result<PendingInstall> {
@@ -218,7 +241,7 @@ impl UserExtensions {
     /// `InstallGalleryExtensionTask`: the downloaded package of `gallery` (a VSIX, or a Zed package), which must be the
     /// extension and version it names. The same version already installed only gets the store's metadata.
     pub fn install_gallery(&self, package: &Path, gallery: &GalleryExtension) -> anyhow::Result<ScannedExtension> {
-        self.install_gallery_with_consent(package, gallery, false)?.commit(self)
+        self.install_gallery_with_consent(package, gallery, false)?.commit(self).map(|(extension, _)| extension)
     }
 
     fn install_gallery_with_consent(&self, package: &Path, gallery: &GalleryExtension, waived_by_list: bool) -> anyhow::Result<PendingInstall> {
@@ -547,15 +570,20 @@ impl UserExtensions {
             replaced.retain(|entry| self.entry_location(entry) != self.entry_location(&installed));
         }
         profile.push(installed);
+        self.publish_profile(file, &profile, publish)?;
+        Ok(replaced)
+    }
+
+    fn publish_profile(&self, file: &Path, profile: &[Value], publish: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let temp = file.with_file_name(format!(".extensions-{}.json", unique_suffix()));
-        if let Err(error) = self.write_profile(&temp, &profile).and_then(|()| publish(&temp)) {
+        if let Err(error) = self.write_profile(&temp, profile).and_then(|()| publish(&temp)) {
             let cleanup = match std::fs::remove_file(temp) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(()),
             };
             return Err(with_cleanup(error, cleanup));
         }
-        Ok(replaced)
+        Ok(())
     }
 
     fn write_profile(&self, file: &Path, entries: &[Value]) -> anyhow::Result<()> {
@@ -755,21 +783,21 @@ impl WindowExtensions {
     }
 
     fn admit(&mut self, session: &mut Session, install: PendingInstall) -> anyhow::Result<Vec<ScannedExtension>> {
-        let extension = install.commit(&self.user)?;
-        self.admit_published(session, extension)
+        let published = install.commit(&self.user)?;
+        self.admit_published(session, published)
     }
 
-    fn admit_published(&mut self, session: &mut Session, extension: ScannedExtension) -> anyhow::Result<Vec<ScannedExtension>> {
+    fn admit_published(&mut self, session: &mut Session, (extension, change): (ScannedExtension, ProfileChange)) -> anyhow::Result<Vec<ScannedExtension>> {
         let id = extension.id.clone();
-        self.apply_delta(session, vec![extension], vec![id.clone()], Some(&id))
+        self.apply_delta(session, vec![extension], vec![id], Some(&change))
     }
 
-    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, mut to_remove: Vec<String>, installing: Option<&str>) -> anyhow::Result<Vec<ScannedExtension>> {
+    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, mut to_remove: Vec<String>, installing: Option<&ProfileChange>) -> anyhow::Result<Vec<ScannedExtension>> {
         let policy = self.user.allowed.list();
         let refusal = std::cell::Cell::new(None);
         let permitted = |extension: &ScannedExtension, decision: Result<(), allowed_extensions::NotAllowed>| {
             if let Err(reason) = decision {
-                if installing.is_some_and(|id| id.eq_ignore_ascii_case(&extension.id)) {
+                if installing.is_some_and(|change| entry_id(&change.entry).eq_ignore_ascii_case(&extension.id)) {
                     refusal.set(Some(reason));
                 }
                 return false;
@@ -799,14 +827,20 @@ impl WindowExtensions {
             let restore: Vec<_> = replaced.iter().filter(|old| {
                 revoked.contains(&old.id.to_lowercase()) && (allowed_extensions::is_exempt(old) || policy.local(old).is_ok())
             }).collect();
-            // A failed .obsolete write must not leave the revoked version in the host.
-            let unmark = restore.iter().try_for_each(|old| {
-                if old.location.starts_with(&self.user.folder) && let Some(key) = old.location.file_name().and_then(|name| name.to_str()) {
-                    self.user.unset_for_removal(key)?;
-                }
-                anyhow::Ok(())
+            let restored_install = installing.and_then(|change| {
+                restore.iter().copied().find(|old| old.id.eq_ignore_ascii_case(entry_id(&change.entry))).map(|old| (change, old))
             });
-            self.commit_delta(session, restore, revoked, |_| true).and(unmark)
+            let permitted_now = |extension: &ScannedExtension| allowed_extensions::is_exempt(extension) || allowed.local(extension).is_ok();
+            self.commit_delta(session, restore, revoked, permitted_now).and_then(|mut denied| {
+                // Removing a denied restore can remap retained Zed extensions, which also need a live check.
+                while !denied.is_empty() {
+                    denied = self.commit_delta(session, Vec::new(), denied, permitted_now)?;
+                }
+                if let Some((change, old)) = restored_install && self.running.iter().any(|running| running.location == old.location) {
+                    change.restore(&self.user, old)?;
+                }
+                Ok(())
+            })
         };
         if let (Some(before), Some(configuration)) = (schemas_before, &session.configuration) {
             let after = schema_contents(&configuration.settings.lock().unwrap());

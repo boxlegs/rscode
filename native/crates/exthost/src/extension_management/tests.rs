@@ -456,15 +456,71 @@ fn revoked_upgrade_restores_the_permitted_running_version() {
         }
     });
     window.run(&mut session, Job::InstallVsix(fixture.vsix("1.0.0", "^1.80.0"))).unwrap();
-    let mut upgrade = window.user.install_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
+    let mut upgrade = window.user.prepare_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap().commit(&window.user).unwrap();
     assert!(window.user.removed().unwrap().contains_key("port.sample-1.0.0"));
-    std::sync::Arc::make_mut(&mut upgrade.description)["activationEvents"] = json!(["*"]);
+    std::sync::Arc::make_mut(&mut upgrade.0.description)["activationEvents"] = json!(["*"]);
     let error = window.admit_published(&mut session, upgrade).unwrap_err();
     responder.join().unwrap();
     assert!(matches!(error.downcast_ref(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
     assert_eq!(window.running.len(), 1);
     assert_eq!(window.running[0].description["version"], "1.0.0");
     assert!(!window.user.removed().unwrap().contains_key("port.sample-1.0.0"));
+    let installed = window.user.scan().unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].description["version"], "1.0.0");
+    assert!(window.user.allowed.local(&installed[0]).is_ok());
+}
+
+#[test]
+fn recovery_only_replaces_its_own_published_profile_entry() {
+    let fixture = Fixture::new("recovery-profile");
+    let user = &fixture.extensions;
+    let old = user.install_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let original = user.profile().unwrap().remove(0);
+    let (_, change) = user.prepare_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap().commit(user).unwrap();
+    let unrelated = profile_entry("Other.Sample", "1.0.0", &user.folder.join("other.sample-1.0.0"), Value::Null);
+    let mut entries = vec![change.entry.clone(), unrelated.clone()];
+    entries[0]["metadata"]["pinned"] = json!(true);
+    user.write_profile(&change.file, &entries).unwrap();
+    change.restore(user, &old).unwrap();
+    assert_eq!(user.profile().unwrap(), entries);
+    assert!(user.removed().unwrap().contains_key("port.sample-1.0.0"));
+
+    entries[0] = change.entry.clone();
+    user.write_profile(&change.file, &entries).unwrap();
+    change.restore(user, &old).unwrap();
+    assert_eq!(user.profile().unwrap(), [original, unrelated]);
+}
+
+#[test]
+fn policy_revoked_during_recovery_removes_the_restore_without_activation() {
+    let fixture = Fixture::new("revoked-restore");
+    let mut window = delta_window(&fixture);
+    let allowed = window.user.allowed.clone();
+    let (mut session, responder) = responding_host(&["$deltaExtensions"; 4], move |index, delta| match index {
+        1 => {
+            assert_eq!(delta["toAdd"][0]["version"], "2.0.0");
+            allowed.set(Some(&json!({"port.sample": ["1.0.0"]})));
+        }
+        2 => {
+            assert_eq!(delta["toAdd"][0]["version"], "1.0.0");
+            allowed.set(Some(&json!({"port.sample": false})));
+        }
+        3 => {
+            assert_eq!(delta["toRemove"].as_array().unwrap().len(), 1);
+            assert_eq!(delta["toRemove"][0]["value"], "Port.Sample");
+            assert_eq!(delta["toAdd"], json!([]));
+        }
+        _ => {}
+    });
+    window.run(&mut session, Job::InstallVsix(fixture.vsix("1.0.0", "^1.80.0"))).unwrap();
+    std::sync::Arc::make_mut(&mut window.running[0].description)["activationEvents"] = json!(["*"]);
+    let error = window.run(&mut session, Job::InstallVsix(fixture.vsix("2.0.0", "^1.80.0"))).unwrap_err();
+    drop(session);
+    responder.join().unwrap();
+    assert!(matches!(error.downcast_ref(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
+    assert!(window.running.is_empty());
+    assert!(window.user.removed().unwrap().contains_key("port.sample-1.0.0"));
 }
 
 #[test]

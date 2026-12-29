@@ -139,7 +139,11 @@ impl Workbench {
     fn editor_extension(&self, editor: &ExtensionEditor) -> Option<Extension> {
         let extension = if let Some(gallery) = &editor.gallery {
             let local = self.local_extensions_where(|installed| installed.id.eq_ignore_ascii_case(&editor.id));
-            self.gallery_extension(gallery, &local)
+            // Installed rows already carry the latest update check from the viewlet.
+            local.into_iter().next().map(|mut installed| {
+                installed.gallery.get_or_insert_with(|| gallery.clone());
+                installed
+            }).unwrap_or_else(|| self.gallery_extension(gallery, &[]))
         } else {
             self.find_extension(&editor.id)?
         };
@@ -986,6 +990,30 @@ mod tests {
         let rendered = |sanitizer| render_markdown_document(readme, sanitizer, |code, _| code.to_owned());
         assert!(rendered(&BUILTIN_README_SANITIZER).contains("href=\"command:update.showCurrentReleaseNotes\""));
         assert!(!rendered(&README_SANITIZER).contains("href=\"command:"));
+    }
+
+    #[gpui::test]
+    fn open_editor_offers_the_latest_permitted_update(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let theme = crate::theme::load_theme(&[exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        workbench.update_in(cx, |workbench, window, cx| {
+            let gallery = |version: &str| GalleryExtension { id: "pub.ext".into(), name: "ext".into(), version: version.into(), ..Default::default() };
+            workbench.extensions_viewlet.installed.push(exthost::scan::ScannedExtension {
+                id: "pub.ext".into(), location: PathBuf::new(),
+                description: json!({"name":"ext","publisher":"pub","version":"1.0.0"}).into(),
+            });
+            workbench.extensions_viewlet.gallery.insert("pub.ext".into(), gallery("2.0.0"));
+            workbench.open_extension_editor(workbench.find_extension("pub.ext").unwrap(), false, window, cx);
+            assert_eq!(workbench.extension_editors[0].gallery.as_ref().unwrap().version, "2.0.0");
+            workbench.extensions_viewlet.allowed.set(Some(&json!({"pub.ext": ["1.0.0", "3.0.0"]})));
+            workbench.extensions_viewlet.gallery.insert("pub.ext".into(), gallery("3.0.0"));
+            workbench.refresh_extension_editors();
+            let editor = &workbench.extension_editors[0];
+            assert!(editor.update_allowed);
+            let extension = workbench.editor_extension(editor).unwrap();
+            assert!(workbench.extension_buttons(&extension, true).iter().any(|button| button.command == "extensions.update" && button.label == "Update to v3.0.0"));
+        });
     }
 
     #[gpui::test]
