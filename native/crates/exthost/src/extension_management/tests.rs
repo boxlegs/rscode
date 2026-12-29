@@ -301,8 +301,8 @@ fn policy_revoked_after_publication_prevents_host_admission() {
     window.user.allowed.set(Some(&json!({"port.sample": false})));
     let (host, peer) = crate::ExtensionHost::silent(crate::Inbox::default());
     drop(peer); // Any attempted host RPC would fail.
-    let id = published.id.clone();
-    assert!(window.apply_delta(&mut Session::new(host), vec![published], vec![id]).unwrap().is_empty());
+    let error = window.admit_published(&mut Session::new(host), published).unwrap_err();
+    assert!(matches!(error.downcast_ref(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
     assert!(window.running.is_empty());
     assert_eq!(fixture.profile_ids().len(), 1);
 }
@@ -438,6 +438,45 @@ fn policy_revoked_during_host_delta_removes_without_activation() {
     let running = window.run(&mut session, Job::Delta(vec![extension], Vec::new())).unwrap();
     responder.join().unwrap();
     assert!(running.is_empty() && window.running.is_empty());
+}
+
+#[test]
+fn revoked_upgrade_restores_the_permitted_running_version() {
+    let fixture = Fixture::new("revoked-upgrade");
+    let mut window = delta_window(&fixture);
+    let allowed = window.user.allowed.clone();
+    let (mut session, responder) = responding_host(&["$deltaExtensions", "$deltaExtensions", "$deltaExtensions"], move |index, delta| {
+        if index == 1 {
+            assert_eq!(delta["toAdd"][0]["version"], "2.0.0");
+            allowed.set(Some(&json!({"port.sample": ["1.0.0"]})));
+        } else if index == 2 {
+            assert_eq!(delta["toRemove"].as_array().unwrap().len(), 1);
+            assert_eq!(delta["toRemove"][0]["value"], "Port.Sample");
+            assert_eq!(delta["toAdd"][0]["version"], "1.0.0");
+        }
+    });
+    window.run(&mut session, Job::InstallVsix(fixture.vsix("1.0.0", "^1.80.0"))).unwrap();
+    let mut upgrade = window.user.install_vsix(&fixture.vsix("2.0.0", "^1.80.0")).unwrap();
+    assert!(window.user.removed().unwrap().contains_key("port.sample-1.0.0"));
+    std::sync::Arc::make_mut(&mut upgrade.description)["activationEvents"] = json!(["*"]);
+    let error = window.admit_published(&mut session, upgrade).unwrap_err();
+    responder.join().unwrap();
+    assert!(matches!(error.downcast_ref(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
+    assert_eq!(window.running.len(), 1);
+    assert_eq!(window.running[0].description["version"], "1.0.0");
+    assert!(!window.user.removed().unwrap().contains_key("port.sample-1.0.0"));
+}
+
+#[test]
+fn activated_upgrade_waits_for_restart_without_an_admission_error() {
+    let fixture = Fixture::new("activated-upgrade");
+    let mut window = delta_window(&fixture);
+    let (mut session, responder) = responding_host(&["$deltaExtensions"], |_, _| {});
+    window.run(&mut session, Job::InstallVsix(fixture.vsix("1.0.0", "^1.80.0"))).unwrap();
+    responder.join().unwrap();
+    session.log.activation_started.insert("port.sample".into());
+    let running = window.run(&mut session, Job::InstallVsix(fixture.vsix("2.0.0", "^1.80.0"))).unwrap();
+    assert_eq!(running[0].description["version"], "1.0.0");
 }
 
 #[test]

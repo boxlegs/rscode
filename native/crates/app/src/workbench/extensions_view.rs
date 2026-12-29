@@ -546,7 +546,7 @@ impl Workbench {
                     state: extension_state,
                     enablement: state,
                     running: running.is_some(),
-                    install_allowed: (true, true), not_allowed_reason: None,
+                    install_allowed: (true, true), update_allowed: true, not_allowed_reason: None,
                     restart_required,
                 }
             })
@@ -584,7 +584,7 @@ impl Workbench {
             return Extension { gallery: Some(gallery.clone()), ..installed.clone() };
         }
         let state = if self.extensions_viewlet.installing.contains(&lower) { ExtensionState::Installing } else { ExtensionState::Uninstalled };
-        Extension { local: None, gallery: Some(gallery.clone()), state, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), not_allowed_reason: None, restart_required: false }
+        Extension { local: None, gallery: Some(gallery.clone()), state, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), update_allowed: true, not_allowed_reason: None, restart_required: false }
     }
 
     /// The extension the view or the editor shows, by id: installed, else from a gallery result.
@@ -1032,6 +1032,7 @@ impl Workbench {
         let allowed = &self.extensions_viewlet.allowed;
         let pane = &mut self.extensions_viewlet.panes[index];
         for extension in &mut pane.extensions {
+            extension.update_allowed = extension.allows_update(allowed);
             extension.not_allowed_reason = Self::not_allowed_reason(allowed, extension);
             if extension.state == ExtensionState::Uninstalled {
                 extension.install_allowed = Self::extension_allowed(allowed, extension);

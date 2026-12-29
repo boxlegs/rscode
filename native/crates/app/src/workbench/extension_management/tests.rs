@@ -711,6 +711,29 @@ fn disallowed_root_stops_dispatch_before_dependencies(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn admission_refusal_stops_only_required_gallery_dependencies(cx: &mut TestAppContext) {
+    for required in [true, false] {
+        let member = &["b.member"][..];
+        let (dependencies, pack) = if required { (member, &[][..]) } else { (&[][..], member) };
+        let (fixture, workbench, cx) = workbench_on_gallery(if required { "required-refusal" } else { "pack-refusal" }, &[("b.member", &[], &[]), ("a.root", dependencies, pack)], cx);
+        workbench.update(cx, |workbench, cx| {
+            let selection = ["b.member", "a.root"].map(|id| workbench.stores.installable_extension(id, None, false, None).unwrap());
+            workbench.extensions_viewlet.set_allowed(Some(&json!({"a": true, "b": true})));
+            drop(workbench.dispatch_gallery(selection.into(), vec![fixture.dir.join("member"), fixture.dir.join("root")], Vec::new(), cx));
+        });
+        cx.run_until_parked();
+        let (Job::InstallGallery { gallery, .. }, reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("member") };
+        assert_eq!(gallery.id, "b.member");
+        let allowed = exthost::allowed_extensions::AllowedExtensions::default();
+        allowed.set(Some(&json!({"b.member": false})));
+        let error = exthost::stores::vscode::InstallError::NotAllowed(allowed.gallery(&gallery).unwrap_err());
+        reply.send(Err(error.to_string())).unwrap();
+        cx.run_until_parked();
+        assert_eq!(sent_jobs(&fixture.messages), if required { vec![] } else { vec!["a.root"] });
+    }
+}
+
+#[gpui::test]
 fn gallery_dispatch_stops_when_the_host_changes(cx: &mut TestAppContext) {
     let (fixture, workbench, cx) = workbench_on_gallery("changed-host", &[("b.dep", &[], &[]), ("a.root", &["b.dep"], &[])], cx);
     workbench.update(cx, |workbench, cx| {

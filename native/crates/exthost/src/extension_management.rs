@@ -747,35 +747,66 @@ impl WindowExtensions {
             Job::Uninstall(id) => {
                 self.user.uninstall(&id)?;
                 let builtin = self.builtins.iter().find(|builtin| builtin.id.eq_ignore_ascii_case(&id)).cloned();
-                return self.apply_delta(session, builtin.into_iter().collect(), vec![id]);
+                return self.apply_delta(session, builtin.into_iter().collect(), vec![id], None);
             }
-            Job::Delta(to_add, to_remove) => return self.apply_delta(session, to_add, to_remove),
+            Job::Delta(to_add, to_remove) => return self.apply_delta(session, to_add, to_remove, None),
         };
         self.admit(session, install)
     }
 
     fn admit(&mut self, session: &mut Session, install: PendingInstall) -> anyhow::Result<Vec<ScannedExtension>> {
         let extension = install.commit(&self.user)?;
-        let id = extension.id.clone();
-        self.apply_delta(session, vec![extension], vec![id])
+        self.admit_published(session, extension)
     }
 
-    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, mut to_remove: Vec<String>) -> anyhow::Result<Vec<ScannedExtension>> {
+    fn admit_published(&mut self, session: &mut Session, extension: ScannedExtension) -> anyhow::Result<Vec<ScannedExtension>> {
+        let id = extension.id.clone();
+        self.apply_delta(session, vec![extension], vec![id.clone()], Some(&id))
+    }
+
+    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, mut to_remove: Vec<String>, installing: Option<&str>) -> anyhow::Result<Vec<ScannedExtension>> {
         let policy = self.user.allowed.list();
-        let permitted = |extension: &ScannedExtension| allowed_extensions::is_exempt(extension) || policy.local(extension).is_ok();
-        let refused: std::collections::HashSet<_> = to_add.extract_if(.., |extension| !permitted(extension)).map(|extension| extension.id.to_lowercase()).collect();
-        to_remove.retain(|id| !refused.contains(&id.to_lowercase()) || !self.running.iter().any(|running| running.id.eq_ignore_ascii_case(id) && permitted(running)));
+        let refusal = std::cell::Cell::new(None);
+        let permitted = |extension: &ScannedExtension, decision: Result<(), allowed_extensions::NotAllowed>| {
+            if let Err(reason) = decision {
+                if installing.is_some_and(|id| id.eq_ignore_ascii_case(&extension.id)) {
+                    refusal.set(Some(reason));
+                }
+                return false;
+            }
+            true
+        };
+        let refused: std::collections::HashSet<_> = to_add.extract_if(.., |extension| {
+            !allowed_extensions::is_exempt(extension) && !permitted(extension, policy.local(extension))
+        }).map(|extension| extension.id.to_lowercase()).collect();
+        to_remove.retain(|id| !refused.contains(&id.to_lowercase()) || !self.running.iter().any(|running| {
+            running.id.eq_ignore_ascii_case(id) && (allowed_extensions::is_exempt(running) || policy.local(running).is_ok())
+        }));
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
         let (to_add, to_remove) = session.applicable_delta(&to_add, &to_remove);
         let schemas_before = session.configuration.as_ref().map(|configuration| schema_contents(&configuration.settings.lock().unwrap()));
         let allowed = self.user.allowed.clone();
+        let replaced: Vec<_> = self.running.iter().filter(|old| {
+            to_add.iter().any(|new| new.id.eq_ignore_ascii_case(&old.id)) && to_remove.contains(&old.id.to_lowercase())
+        }).cloned().collect();
         let revoked = self.commit_delta(session, to_add, to_remove, |extension| {
-            allowed_extensions::is_exempt(extension) || allowed.local(extension).is_ok()
+            allowed_extensions::is_exempt(extension) || permitted(extension, allowed.local(extension))
         })?;
         let compensation = if revoked.is_empty() {
-            Ok(Vec::new())
+            Ok(())
         } else {
-            self.commit_delta(session, Vec::new(), revoked, |_| true)
+            let policy = self.user.allowed.list();
+            let restore: Vec<_> = replaced.iter().filter(|old| {
+                revoked.contains(&old.id.to_lowercase()) && (allowed_extensions::is_exempt(old) || policy.local(old).is_ok())
+            }).collect();
+            // A failed .obsolete write must not leave the revoked version in the host.
+            let unmark = restore.iter().try_for_each(|old| {
+                if old.location.starts_with(&self.user.folder) && let Some(key) = old.location.file_name().and_then(|name| name.to_str()) {
+                    self.user.unset_for_removal(key)?;
+                }
+                anyhow::Ok(())
+            });
+            self.commit_delta(session, restore, revoked, |_| true).and(unmark)
         };
         if let (Some(before), Some(configuration)) = (schemas_before, &session.configuration) {
             let after = schema_contents(&configuration.settings.lock().unwrap());
@@ -784,6 +815,9 @@ impl WindowExtensions {
             }
         }
         compensation?;
+        if let Some(reason) = refusal.take() {
+            return Err(crate::stores::vscode::InstallError::NotAllowed(reason).into());
+        }
         Ok(self.running.clone())
     }
 

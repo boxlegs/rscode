@@ -588,7 +588,7 @@ impl Workbench {
     fn dispatch_gallery(&mut self, selection: Vec<exthost::stores::GalleryExtension>, paths: Vec<PathBuf>, mut approved: Vec<String>, cx: &mut Context<Self>) -> Outcome {
         let host_start = self.extension_host_starts;
         let check_host = move |workbench: &Workbench| {
-            anyhow::ensure!(workbench.is_current_host(host_start), "The extension host changed during installation. Try again.");
+            anyhow::ensure!(workbench.is_current_host(host_start), crate::nls::localize_args("rscode/workbench/extensions#hostChanged", "The extension host changed during installation. Try again.", &[]));
             anyhow::Ok(())
         };
         let root = selection.last().expect("a gallery install includes its root");

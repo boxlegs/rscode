@@ -197,7 +197,7 @@ fn copied_extension_info_names_its_store_and_skips_a_missing_link() {
     mirror.name = "Company Mirror".into();
     let stores = exthost::stores::Stores::new(vec![exthost::stores::test_support::vscode_store("open-vsx", "https://open-vsx.org/vscode/gallery"), mirror], "1.148.0");
     let gallery = GalleryExtension { id: "pub.ext".into(), name: "ext".into(), version: "1.0.0".into(), publisher_display_name: "Pub".into(), detail_link: "https://mirror.example/item?itemName=pub.ext".into(), store: "mirror".into(), ..Default::default() };
-    let extension = Extension { local: None, gallery: Some(gallery.clone()), state: ExtensionState::Uninstalled, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), not_allowed_reason: None, restart_required: false };
+    let extension = Extension { local: None, gallery: Some(gallery.clone()), state: ExtensionState::Uninstalled, enablement: EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), update_allowed: true, not_allowed_reason: None, restart_required: false };
     let last_line = |extension: &Extension| copy_text(&stores, extension).lines().last().unwrap_or_default().to_owned();
     assert_eq!(last_line(&extension), "Company Mirror Link: https://mirror.example/item?itemName=pub.ext");
     let linkless = Extension { gallery: Some(GalleryExtension { detail_link: String::new(), ..gallery }), ..extension };

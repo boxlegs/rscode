@@ -804,20 +804,22 @@ fn prepare_window(request: WindowRequest, cx: &mut App) -> anyhow::Result<(Prepa
     user_extensions.allowed.set(settings.get_value(Some(exthost::allowed_extensions::SETTING), &Overrides::default()).as_ref());
     // extensionEnablementService.ts `_isDisabledByVirtualWorkspace` and `DisabledByAllowlist`, read once the settings
     // hold the user's value: what they disable never reaches the host nor the registries.
-    if virtual_workspace.is_some() || user_extensions.allowed.restricts() {
+    while virtual_workspace.is_some() || user_extensions.allowed.restricts() {
         let disabled = {
             let mut profile = storage.profile.lock().unwrap();
             let mut workspace_storage = storage.workspace.lock().unwrap();
             workbench::extensions_view::disabled_at_startup(&extensions, &mut profile, workspace.is_some().then_some(&mut *workspace_storage), &disabled_in_env, disable_all_in_env, &developed, bisect.as_ref(), virtual_workspace.as_ref(), &user_extensions.allowed)
         };
-        if !disabled.is_empty() {
-            extensions.retain(|extension| !disabled.contains(&extension.id));
-            exthost::zed_manifest::resolve_language_ids(&mut extensions, &[]);
-            settings = load_settings(&extensions);
-            // The settings loaded again start trusted: an untrusted workspace keeps its restricted settings out.
-            if !workspace_trust.is_trusted() {
-                settings.update_workspace_trust(false);
-            }
+        if disabled.is_empty() {
+            break;
+        }
+        extensions.retain(|extension| !disabled.contains(&extension.id));
+        exthost::zed_manifest::resolve_language_ids(&mut extensions, &[]);
+        settings = load_settings(&extensions);
+        // Native policy can change on reload. Each pass removes at least one extension or stops.
+        user_extensions.allowed.set(settings.get_value(Some(exthost::allowed_extensions::SETTING), &Overrides::default()).as_ref());
+        if !workspace_trust.is_trusted() {
+            settings.update_workspace_trust(false);
         }
     }
     let theme = match flag_value("--theme") {

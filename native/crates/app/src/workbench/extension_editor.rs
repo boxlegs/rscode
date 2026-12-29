@@ -42,6 +42,7 @@ pub struct ExtensionEditor {
     /// The gallery entry the editor was opened with, kept for an extension that is not installed.
     pub gallery: Option<GalleryExtension>,
     install_allowed: (bool, bool),
+    update_allowed: bool,
     auto_update_allowed: bool,
     not_allowed_reason: Option<gpui::SharedString>,
     pub tab: Tab,
@@ -92,7 +93,7 @@ impl Workbench {
             let document = TextDocument::from_text(EXTENSION_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());
             self.extension_editors.retain(|editor| editor.path != path);
             let (install_allowed, auto_update_allowed) = self.editor_install_allowed(&extension);
-            self.extension_editors.push(ExtensionEditor { not_allowed_reason: Self::not_allowed_reason(&self.extensions_viewlet.allowed, &extension), install_allowed, auto_update_allowed, id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
+            self.extension_editors.push(ExtensionEditor { update_allowed: extension.allows_update(&self.extensions_viewlet.allowed), not_allowed_reason: Self::not_allowed_reason(&self.extensions_viewlet.allowed, &extension), install_allowed, auto_update_allowed, id: id.clone(), path: path.clone(), gallery: extension.gallery.clone(), tab: Tab::Details, readme: None, changelog: None, has_local_changelog, webview: None, feature: 0, hovered_feature_row: None, feature_content: Rc::default(), feature_columns: RefCell::default(), page: ScrollHandle::new(), page_bounds: Rc::default(), header_bounds: Rc::default(), webview_at_start: true });
             self.editors.open(document, preview);
         }
         self.editors_changed(cx);
@@ -142,7 +143,7 @@ impl Workbench {
         } else {
             self.find_extension(&editor.id)?
         };
-        Some(Extension { install_allowed: editor.install_allowed, not_allowed_reason: editor.not_allowed_reason.clone(), ..extension })
+        Some(Extension { update_allowed: editor.update_allowed, install_allowed: editor.install_allowed, not_allowed_reason: editor.not_allowed_reason.clone(), ..extension })
     }
 
     /// Selecting the header leaves GPUI logically blurred, so Windows needs the exact pane's WebView2 to return native keyboard focus.
@@ -167,6 +168,7 @@ impl Workbench {
                 self.extension_editors[index].not_allowed_reason = Self::not_allowed_reason(&self.extensions_viewlet.allowed, &extension);
                 let permissions = self.editor_install_allowed(&extension);
                 let editor = &mut self.extension_editors[index];
+                editor.update_allowed = extension.allows_update(&self.extensions_viewlet.allowed);
                 (editor.install_allowed, editor.auto_update_allowed) = permissions;
             }
         }
@@ -1369,7 +1371,7 @@ mod tests {
     #[test]
     fn a_zed_page_names_its_authors_and_the_parts_left_out() {
         let gallery = GalleryExtension { authors: vec!["Jane Doe <jane@example.com>".into(), "Max".into()], provides: vec!["grammars".into(), "slash-commands".into(), "context-servers".into()], ..GalleryExtension::default() };
-        let row = Extension { local: None, gallery: Some(gallery), state: crate::extensions_model::ExtensionState::Uninstalled, enablement: crate::extension_enablement::EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), not_allowed_reason: None, restart_required: false };
+        let row = Extension { local: None, gallery: Some(gallery), state: crate::extensions_model::ExtensionState::Uninstalled, enablement: crate::extension_enablement::EnablementState::EnabledGlobally, running: false, install_allowed: (true, true), update_allowed: true, not_allowed_reason: None, restart_required: false };
         assert_eq!(authors(&row).as_deref(), Some("Jane Doe, Max"));
         assert_eq!(not_available(&row).as_deref(), Some("Not available in RSCode: Context Servers, Slash Commands"));
         let manifest = json!({ "authors": ["Jane Doe <jane@example.com>"], "grammars": { "toml": {} } });

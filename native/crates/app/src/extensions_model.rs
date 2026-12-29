@@ -34,10 +34,16 @@ pub struct Extension {
     pub restart_required: bool,
     /// Install and pre-release availability, computed when a pane or editor receives its model.
     pub install_allowed: (bool, bool),
+    /// Whether policy permits the exact gallery version offered for update.
+    pub update_allowed: bool,
     pub not_allowed_reason: Option<gpui::SharedString>,
 }
 
 impl Extension {
+    pub fn allows_update(&self, allowed: &exthost::allowed_extensions::AllowedExtensions) -> bool {
+        self.gallery.as_ref().is_none_or(|gallery| allowed.gallery(gallery).is_ok())
+    }
+
     fn manifest(&self) -> Option<&Value> {
         self.local.as_ref().map(|local| &*local.description)
     }
