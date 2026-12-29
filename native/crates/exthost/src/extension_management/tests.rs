@@ -296,24 +296,17 @@ fn policy_revoked_after_publication_prevents_host_admission() {
     assert_eq!(fixture.profile_ids().len(), 1);
 }
 
-#[test]
-fn policy_revoked_during_host_delta_removes_without_activation() {
+fn responding_host(methods: &'static [&str], mut inspect: impl FnMut(usize, &Value) + Send + 'static) -> (Session, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use crate::frame::{Frame, FrameReader, FrameType, encode_frame};
     use crate::rpc::{Arg, Message, Reply, decode, encode};
 
-    let fixture = Fixture::new("in-flight-denial");
-    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
-    let extension = ScannedExtension {
-        id: "P.User".into(), location: fixture.root.join("user"),
-        description: json!({"identifier":{"value":"P.User"}, "version":"1.0.0", "activationEvents":["*"], "main":"./main.js"}).into(),
-    };
-    let allowed = window.user.allowed.clone();
     let (host, mut peer) = crate::ExtensionHost::silent(crate::Inbox::default());
     let responder = std::thread::spawn(move || {
         let mut reader = FrameReader::default();
         let mut buffer = [0; 4096];
-        for id in 1..=2 {
+        for (index, expected) in methods.iter().enumerate() {
+            let id = index as u32 + 1;
             let frame = loop {
                 if let Some(frame) = reader.next_frame().unwrap() {
                     if frame.kind == FrameType::Regular { break frame }
@@ -324,21 +317,114 @@ fn policy_revoked_during_host_delta_removes_without_activation() {
                 reader.push(&buffer[..n]);
             };
             let Message::Request { req, method, args, .. } = decode(&frame.data).unwrap() else { panic!("request") };
-            assert_eq!(method, "$deltaExtensions");
-            let Arg::Json(delta) = &args[0] else { panic!("delta") };
-            if id == 1 {
-                assert_eq!(delta["toAdd"][0]["identifier"]["value"], "P.User");
-                allowed.set(Some(&json!({"p.user": false})));
-            } else {
-                assert_eq!(delta["toRemove"], json!([{"value":"P.User"}]));
-                assert_eq!(delta["toAdd"], json!([]));
-            }
+            assert_eq!(method, *expected);
+            let Arg::Json(value) = &args[0] else { panic!("JSON argument") };
+            inspect(index, value);
             let mut reply = Vec::new();
             encode_frame(&Frame { kind: FrameType::Regular, id, ack: frame.id, data: encode(&Message::ReplyOk { req, value: Reply::Empty }) }, &mut reply);
             peer.write_all(&reply).unwrap();
         }
     });
-    let running = window.run(&mut Session::new(host), Job::Delta(vec![extension], Vec::new())).unwrap();
+    (Session::new(host), responder)
+}
+
+fn delta_window(fixture: &Fixture) -> WindowExtensions {
+    WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() }
+}
+
+fn contributing(id: &str, contributes: Value) -> ScannedExtension {
+    ScannedExtension {
+        id: id.into(), location: id.into(),
+        description: json!({"identifier":{"value":id},"version":"1.0.0","contributes":contributes}).into(),
+    }
+}
+
+#[test]
+fn failed_removal_keeps_the_last_acknowledged_extension() {
+    use std::io::Write;
+    use crate::frame::{Frame, FrameType, encode_frame};
+    use crate::rpc::{Message, Reply, encode};
+    let fixture = Fixture::new("failed-host-removal");
+    let mut window = delta_window(&fixture);
+    let (host, mut peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    let mut session = Session::new(host);
+    let mut replies = Vec::new();
+    for (id, message) in [(1, Message::ReplyOk { req: 1, value: Reply::Empty }), (2, Message::ReplyErr { req: 2, error: None })] {
+        encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: encode(&message) }, &mut replies);
+    }
+    peer.write_all(&replies).unwrap();
+    window.run(&mut session, Job::Delta(vec![contributing("p.user", json!({}))], Vec::new())).unwrap();
+    let remove = vec!["p.user".to_owned()];
+    assert!(window.run(&mut session, Job::Delta(Vec::new(), remove.clone())).is_err());
+    assert_eq!(session.applicable_delta(&[], &remove).1, remove);
+    assert_eq!(window.running[0].id, "p.user");
+    assert_eq!(window.run(&mut session, Job::Delta(Vec::new(), Vec::new())).unwrap()[0].id, "p.user");
+}
+
+#[test]
+fn revocation_restores_a_retained_zed_language() {
+    let fixture = Fixture::new("revoked-language");
+    let mut window = delta_window(&fixture);
+    let mut zed = contributing("p.zed", json!({"languages":[{"zedName":"Shell Script","id":"shell script","aliases":["Shell Script"]}]}));
+    std::sync::Arc::make_mut(&mut zed.description)["zedManifest"] = json!({});
+    let shell = contributing("p.shell", json!({"languages":[{"id":"shellscript","aliases":["Shell Script"]}]}));
+    let allowed = window.user.allowed.clone();
+    let (mut session, responder) = responding_host(&["$deltaExtensions", "$deltaExtensions", "$deltaExtensions"], move |index, delta| {
+        let language = &delta["toAdd"][0]["contributes"]["languages"][0];
+        if index == 1 {
+            assert_eq!(language["id"], "shellscript");
+            allowed.set(Some(&json!({"p.shell":false,"*":true})));
+        } else if index == 2 {
+            assert_eq!(delta["toRemove"], json!([{"value":"p.shell"},{"value":"p.zed"}]));
+            assert_eq!(language["id"], "shell script");
+            assert_eq!(language["aliases"], json!(["Shell Script"]));
+        }
+    });
+    window.run(&mut session, Job::Delta(vec![zed], Vec::new())).unwrap();
+    let running = window.run(&mut session, Job::Delta(vec![shell], Vec::new())).unwrap();
+    responder.join().unwrap();
+    assert_eq!(running[0].description["contributes"]["languages"][0]["id"], "shell script");
+}
+
+#[test]
+fn partial_revocation_reports_the_retained_command_schema() {
+    let fixture = Fixture::new("revoked-setting");
+    let mut window = delta_window(&fixture);
+    let command = contributing("p.command", json!({"commands":[{"command":"p.run","title":"Run"}]}));
+    let setting = contributing("p.setting", json!({"configuration":{"properties":{"p.enabled":{"type":"boolean","default":true}}}}));
+    let allowed = window.user.allowed.clone();
+    let (mut session, responder) = responding_host(&["$acceptConfigurationChanged", "$deltaExtensions", "$acceptConfigurationChanged", "$deltaExtensions", "$onFileEvent"], move |index, value| {
+        if index == 1 {
+            allowed.set(Some(&json!({"p.setting":false,"*":true})));
+        } else if index == 4 {
+            assert!(value["changed"].as_array().unwrap().iter().any(|uri| uri["path"] == "/keybindings"));
+        }
+    });
+    let settings = config::service::Settings::load(Registry::with_extensions(&[]), fixture.root.clone(), None);
+    session.configuration = Some(crate::main_thread_configuration::MainThreadConfiguration::new(std::sync::Arc::new(std::sync::Mutex::new(settings)), false));
+    window.run(&mut session, Job::Delta(vec![command, setting], Vec::new())).unwrap();
+    responder.join().unwrap();
+}
+
+#[test]
+fn policy_revoked_during_host_delta_removes_without_activation() {
+    let fixture = Fixture::new("in-flight-denial");
+    let mut window = delta_window(&fixture);
+    let extension = ScannedExtension {
+        id: "P.User".into(), location: fixture.root.join("user"),
+        description: json!({"identifier":{"value":"P.User"}, "version":"1.0.0", "activationEvents":["*"], "main":"./main.js"}).into(),
+    };
+    let allowed = window.user.allowed.clone();
+    let (mut session, responder) = responding_host(&["$deltaExtensions", "$deltaExtensions"], move |index, delta| {
+        if index == 0 {
+            assert_eq!(delta["toAdd"][0]["identifier"]["value"], "P.User");
+            allowed.set(Some(&json!({"p.user": false})));
+        } else {
+            assert_eq!(delta["toRemove"], json!([{"value":"P.User"}]));
+            assert_eq!(delta["toAdd"], json!([]));
+        }
+    });
+    let running = window.run(&mut session, Job::Delta(vec![extension], Vec::new())).unwrap();
     responder.join().unwrap();
     assert!(running.is_empty() && window.running.is_empty());
 }

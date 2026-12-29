@@ -152,7 +152,12 @@ fn signed_registry_search_install_restart_and_update() {
     let versions = stores.get_all_compatible_versions("p.theme", None, false, None).unwrap();
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0].target_platforms, [UNIVERSAL]);
-    assert_eq!(stores.installable_extension("p.theme", None, false, None).unwrap().target_platform, UNIVERSAL);
+    let universal = stores.installable_extension("p.theme", None, false, None).unwrap();
+    assert_eq!(universal.target_platform, UNIVERSAL);
+    stores.allowed().set(Some(&json!({"p.theme": ["1.0.0"]})));
+    assert_eq!(stores.installable_extension("p.theme", None, false, None).unwrap().target_platform, CURRENT_TARGET_PLATFORM);
+    let saved = stores.download(&universal, Operation::Install, &root, false).unwrap();
+    assert_eq!(fs::read(saved).unwrap(), v1);
     stores.allowed().set(Some(&json!({"p.pack": false, "*": true})));
     let members = stores.dependencies_and_packs(Some("local"), &row.id, &row.dependencies, &row.extension_pack, &[], false).unwrap();
     assert_eq!(members.iter().map(|member| member.id.as_str()).collect::<Vec<_>>(), ["p.dep"]);

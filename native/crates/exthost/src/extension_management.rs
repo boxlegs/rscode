@@ -757,44 +757,55 @@ impl WindowExtensions {
         let refused: std::collections::HashSet<_> = to_add.extract_if(.., |extension| !permitted(extension)).map(|extension| extension.id.to_lowercase()).collect();
         to_remove.retain(|id| !refused.contains(&id.to_lowercase()) || !self.running.iter().any(|running| running.id.eq_ignore_ascii_case(id) && permitted(running)));
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
-        let (to_add, mut to_remove) = session.applicable_delta(&to_add, &to_remove);
-        let to_add: Vec<ScannedExtension> = to_add.into_iter().cloned().collect();
-        self.running.retain(|extension| !to_remove.contains(&extension.id.to_lowercase()));
-        let kept = self.running.len();
-        self.running.extend(to_add);
-        let remapped: Vec<usize> = zed_manifest::resolve_language_ids(&mut self.running, &[]).into_iter().filter(|index| *index < kept).collect();
-        to_remove.extend(remapped.iter().map(|index| self.running[*index].id.to_lowercase()));
-        let to_add: Vec<&ScannedExtension> = remapped.iter().map(|index| &self.running[*index]).chain(&self.running[kept..]).collect();
-        let mut schema_event = Self::update_configuration(session, &self.running);
-        let revoked = session.delta_extensions(&to_add, &to_remove, |extension| {
-            allowed_extensions::is_exempt(extension) || self.user.allowed.local(extension).is_ok()
+        let (to_add, to_remove) = session.applicable_delta(&to_add, &to_remove);
+        let schemas_before = session.configuration.as_ref().map(|configuration| schema_contents(&configuration.settings.lock().unwrap()));
+        let allowed = self.user.allowed.clone();
+        let revoked = self.commit_delta(session, to_add, to_remove, |extension| {
+            allowed_extensions::is_exempt(extension) || allowed.local(extension).is_ok()
         })?;
-        if !revoked.is_empty() {
-            self.running.retain(|extension| !revoked.contains(&extension.id.to_lowercase()));
-            schema_event = Self::update_configuration(session, &self.running).or(schema_event);
-            session.delta_extensions(&[], &revoked, |_| true)?;
+        let compensation = if revoked.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.commit_delta(session, Vec::new(), revoked, |_| true)
+        };
+        if let (Some(before), Some(configuration)) = (schemas_before, &session.configuration) {
+            let after = schema_contents(&configuration.settings.lock().unwrap());
+            if let Some(event) = schema_changes(&before, &after) {
+                session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
+            }
         }
-        if let Some(event) = schema_event {
-            session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
-        }
+        compensation?;
         Ok(self.running.clone())
     }
 
-    fn update_configuration(session: &mut Session, running: &[ScannedExtension]) -> Option<Value> {
-        let mut schema_event = None;
+    fn commit_delta(
+        &mut self, session: &mut Session, to_add: Vec<&ScannedExtension>, mut to_remove: Vec<String>,
+        can_activate: impl Fn(&ScannedExtension) -> bool,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut next_running = self.running.clone();
+        next_running.retain(|extension| !to_remove.contains(&extension.id.to_lowercase()));
+        let kept = next_running.len();
+        next_running.extend(to_add.into_iter().cloned());
+        let remapped: Vec<_> = zed_manifest::resolve_language_ids(&mut next_running, &[]).into_iter().filter(|index| *index < kept).collect();
+        to_remove.extend(remapped.iter().map(|index| next_running[*index].id.to_lowercase()));
+        let to_add: Vec<_> = remapped.iter().map(|index| &next_running[*index]).chain(&next_running[kept..]).collect();
+        Self::update_configuration(session, &next_running);
+        let revoked = session.delta_extensions(&to_add, &to_remove, can_activate).inspect_err(|_| Self::update_configuration(session, &self.running))?;
+        self.running = next_running;
+        Ok(revoked)
+    }
+
+    fn update_configuration(session: &mut Session, running: &[ScannedExtension]) {
         if let Some(configuration) = &session.configuration {
             let described: Vec<(&str, &Value)> = running.iter().map(|extension| (extension.id.as_str(), &*extension.description)).collect();
             let mut settings = configuration.settings.lock().unwrap();
-            let schemas_before = schema_contents(&settings);
             let change = settings.set_registry(Registry::with_extensions(&described));
             let args = changed_args(&settings, configuration.send_scopes, &change);
-            schema_event = schema_changes(&schemas_before, &schema_contents(&settings));
             drop(settings);
             if !change.is_empty() {
                 session.notify("ExtHostConfiguration", "$acceptConfigurationChanged", args);
             }
         }
-        schema_event
     }
 }
 

@@ -579,12 +579,19 @@ fn reallow_during_removal(cx: &mut TestAppContext, failed: bool) {
     let (fixture, workbench, cx) = workbench_on_gallery(name, &[], cx);
     let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
     let installed = user.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
-    workbench.update(cx, |workbench, cx| {
+    let outcome = workbench.update(cx, |workbench, cx| {
         workbench.settings.lock().unwrap().update_value("extensions.autoCheckUpdates", Some(&json!(false)), config::service::Target::User, None, &[]).unwrap();
         workbench.set_installed_extensions(Vec::new(), user, Vec::new(), cx);
         workbench.extensions = vec![installed.clone()];
-        set_allowed(workbench, json!({"a": false}), cx);
+        let outcome = if failed {
+            workbench.extensions_viewlet.set_allowed(Some(&json!({"a": false})));
+            Some(workbench.run_enablement_delta(Vec::new(), vec!["a.root".into()], cx))
+        } else {
+            set_allowed(workbench, json!({"a": false}), cx);
+            None
+        };
         set_allowed(workbench, json!("*"), cx);
+        outcome
     });
     cx.run_until_parked();
     let (Job::Delta(add, remove), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("removal") };
@@ -608,6 +615,10 @@ fn reallow_during_removal(cx: &mut TestAppContext, failed: bool) {
     assert!(remove.is_empty());
     reply.send(Ok(add)).unwrap();
     cx.run_until_parked();
+    if let Some(outcome) = outcome {
+        let crate::commands::Outcome::Pending(mut reply) = outcome else { panic!("pending removal") };
+        assert_eq!(reply.try_recv().unwrap().unwrap().unwrap_err()["message"], "removal timed out");
+    }
     assert!(workbench.read_with(cx, |workbench, _| workbench.find_extension("a.root").unwrap().running));
     assert!(sent_deltas(&fixture.messages).is_empty());
 }

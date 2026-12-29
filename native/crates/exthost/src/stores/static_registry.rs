@@ -607,7 +607,9 @@ impl Registry {
     pub fn save(&self, row: &GalleryExtension, location: &Path) -> Result<()> {
         let snapshot = self.snapshot(true)?;
         let entry = snapshot.catalog.entry(&row.id).context("Extension removed")?;
-        let release = self.select(entry, Some(&row.version), true, true).context("Release removed")?;
+        let release = entry.versions.iter()
+            .find(|r| r.version == row.version && r.platform() == row.target_platform && self.compatible(entry, r, true, true))
+            .context("Release removed")?;
         let mut current = self.row(&snapshot, entry, release);
         current.has_pre_release_version = row.has_pre_release_version;
         ensure!(current == *row, "Registry release changed");
