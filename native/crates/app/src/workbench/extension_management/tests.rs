@@ -566,7 +566,17 @@ fn allowed_changes_respect_restricted_mode(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn reallowed_while_removal_is_pending(cx: &mut TestAppContext) {
-    let (fixture, workbench, cx) = workbench_on_gallery("allowed-in-flight", &[], cx);
+    reallow_during_removal(cx, false);
+}
+
+#[gpui::test]
+fn reallowed_after_a_failed_removal_reply(cx: &mut TestAppContext) {
+    reallow_during_removal(cx, true);
+}
+
+fn reallow_during_removal(cx: &mut TestAppContext, failed: bool) {
+    let name = if failed { "allowed-removal-error" } else { "allowed-in-flight" };
+    let (fixture, workbench, cx) = workbench_on_gallery(name, &[], cx);
     let user = UserExtensions::new(fixture.dir.join("extensions"), &crate::VERSION);
     let installed = user.install_vsix(&write_vsix(&fixture.dir, &[], &[])).unwrap();
     workbench.update(cx, |workbench, cx| {
@@ -581,6 +591,15 @@ fn reallowed_while_removal_is_pending(cx: &mut TestAppContext) {
     assert!(add.is_empty());
     assert_eq!(remove, ["a.root"]);
     assert!(sent_deltas(&fixture.messages).is_empty());
+    let reply = if failed {
+        reply.send(Err("removal timed out".into())).unwrap();
+        cx.run_until_parked();
+        let (Job::Delta(add, remove), sync) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("sync") };
+        assert!(add.is_empty() && remove.is_empty());
+        sync
+    } else {
+        reply
+    };
     reply.send(Ok(Vec::new())).unwrap();
     cx.run_until_parked();
     let (Job::Delta(add, remove), reply) = fixture.messages.try_iter().find_map(|message| message.extensions).unwrap() else { panic!("addition") };

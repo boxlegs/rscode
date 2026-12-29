@@ -282,6 +282,68 @@ fn stable_artifact_is_allowed_after_a_pre_release() {
 }
 
 #[test]
+fn policy_revoked_after_publication_prevents_host_admission() {
+    let fixture = Fixture::new("published-denial");
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    let pending = window.user.prepare_vsix(&fixture.vsix("1.0.0", "^1.80.0")).unwrap();
+    let published = pending.commit(&window.user).unwrap();
+    window.user.allowed.set(Some(&json!({"port.sample": false})));
+    let (host, peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    drop(peer); // Any attempted host RPC would fail.
+    let id = published.id.clone();
+    assert!(window.apply_delta(&mut Session::new(host), vec![published], vec![id]).unwrap().is_empty());
+    assert!(window.running.is_empty());
+    assert_eq!(fixture.profile_ids().len(), 1);
+}
+
+#[test]
+fn policy_revoked_during_host_delta_removes_without_activation() {
+    use std::io::{Read, Write};
+    use crate::frame::{Frame, FrameReader, FrameType, encode_frame};
+    use crate::rpc::{Arg, Message, Reply, decode, encode};
+
+    let fixture = Fixture::new("in-flight-denial");
+    let mut window = WindowExtensions { builtins: Vec::new(), running: Vec::new(), user: fixture.extensions.clone_for_profile(), proposed_api: crate::proposed_api::ProposedApi::unbuilt() };
+    let extension = ScannedExtension {
+        id: "P.User".into(), location: fixture.root.join("user"),
+        description: json!({"identifier":{"value":"P.User"}, "version":"1.0.0", "activationEvents":["*"], "main":"./main.js"}).into(),
+    };
+    let allowed = window.user.allowed.clone();
+    let (host, mut peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+    let responder = std::thread::spawn(move || {
+        let mut reader = FrameReader::default();
+        let mut buffer = [0; 4096];
+        for id in 1..=2 {
+            let frame = loop {
+                if let Some(frame) = reader.next_frame().unwrap() {
+                    if frame.kind == FrameType::Regular { break frame }
+                    continue;
+                }
+                let n = peer.read(&mut buffer).unwrap();
+                assert_ne!(n, 0);
+                reader.push(&buffer[..n]);
+            };
+            let Message::Request { req, method, args, .. } = decode(&frame.data).unwrap() else { panic!("request") };
+            assert_eq!(method, "$deltaExtensions");
+            let Arg::Json(delta) = &args[0] else { panic!("delta") };
+            if id == 1 {
+                assert_eq!(delta["toAdd"][0]["identifier"]["value"], "P.User");
+                allowed.set(Some(&json!({"p.user": false})));
+            } else {
+                assert_eq!(delta["toRemove"], json!([{"value":"P.User"}]));
+                assert_eq!(delta["toAdd"], json!([]));
+            }
+            let mut reply = Vec::new();
+            encode_frame(&Frame { kind: FrameType::Regular, id, ack: frame.id, data: encode(&Message::ReplyOk { req, value: Reply::Empty }) }, &mut reply);
+            peer.write_all(&reply).unwrap();
+        }
+    });
+    let running = window.run(&mut Session::new(host), Job::Delta(vec![extension], Vec::new())).unwrap();
+    responder.join().unwrap();
+    assert!(running.is_empty() && window.running.is_empty());
+}
+
+#[test]
 fn queued_delta_obeys_the_current_allowed_list() {
     use std::io::Write;
     use crate::frame::{Frame, FrameType, encode_frame};

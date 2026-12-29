@@ -1430,6 +1430,13 @@ impl Workbench {
         let (sender, receiver) = futures::channel::oneshot::channel();
         cx.spawn(async move |workbench, cx| {
             let Ok(mut result) = reply.await else { return };
+            if result.is_err() {
+                // The host may have applied the removal before the reply timed out. Resync once.
+                let sync = workbench.update(cx, |workbench, cx| workbench.run_extension_jobs(vec![Job::Delta(Vec::new(), Vec::new())], None, cx, |error| error));
+                if let Ok(Outcome::Pending(next)) = sync && let Ok(answer) = next.await {
+                    result = answer;
+                }
+            }
             if result.is_ok() {
                 // Retry only removals the host actually applied. An activated extension stays until restart.
                 let follow_up = workbench.update(cx, |workbench, cx| {

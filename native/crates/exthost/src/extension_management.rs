@@ -740,13 +740,7 @@ impl WindowExtensions {
                 let builtin = self.builtins.iter().find(|builtin| builtin.id.eq_ignore_ascii_case(&id)).cloned();
                 return self.apply_delta(session, builtin.into_iter().collect(), vec![id]);
             }
-            Job::Delta(mut to_add, mut to_remove) => {
-                let policy = self.user.allowed.list();
-                let permitted = |extension: &ScannedExtension| allowed_extensions::is_exempt(extension) || policy.local(extension).is_ok();
-                let refused: std::collections::HashSet<_> = to_add.extract_if(.., |extension| !permitted(extension)).map(|extension| extension.id.to_lowercase()).collect();
-                to_remove.retain(|id| !refused.contains(&id.to_lowercase()) || !self.running.iter().any(|running| running.id.eq_ignore_ascii_case(id) && permitted(running)));
-                return self.apply_delta(session, to_add, to_remove);
-            }
+            Job::Delta(to_add, to_remove) => return self.apply_delta(session, to_add, to_remove),
         };
         self.admit(session, install)
     }
@@ -757,7 +751,11 @@ impl WindowExtensions {
         self.apply_delta(session, vec![extension], vec![id])
     }
 
-    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, to_remove: Vec<String>) -> anyhow::Result<Vec<ScannedExtension>> {
+    fn apply_delta(&mut self, session: &mut Session, mut to_add: Vec<ScannedExtension>, mut to_remove: Vec<String>) -> anyhow::Result<Vec<ScannedExtension>> {
+        let policy = self.user.allowed.list();
+        let permitted = |extension: &ScannedExtension| allowed_extensions::is_exempt(extension) || policy.local(extension).is_ok();
+        let refused: std::collections::HashSet<_> = to_add.extract_if(.., |extension| !permitted(extension)).map(|extension| extension.id.to_lowercase()).collect();
+        to_remove.retain(|id| !refused.contains(&id.to_lowercase()) || !self.running.iter().any(|running| running.id.eq_ignore_ascii_case(id) && permitted(running)));
         self.proposed_api.update_enabled_api_proposals(&mut to_add);
         let (to_add, mut to_remove) = session.applicable_delta(&to_add, &to_remove);
         let to_add: Vec<ScannedExtension> = to_add.into_iter().cloned().collect();
@@ -767,8 +765,15 @@ impl WindowExtensions {
         let remapped: Vec<usize> = zed_manifest::resolve_language_ids(&mut self.running, &[]).into_iter().filter(|index| *index < kept).collect();
         to_remove.extend(remapped.iter().map(|index| self.running[*index].id.to_lowercase()));
         let to_add: Vec<&ScannedExtension> = remapped.iter().map(|index| &self.running[*index]).chain(&self.running[kept..]).collect();
-        let schema_event = Self::update_configuration(session, &self.running);
-        session.delta_extensions(&to_add, &to_remove)?;
+        let mut schema_event = Self::update_configuration(session, &self.running);
+        let revoked = session.delta_extensions(&to_add, &to_remove, |extension| {
+            allowed_extensions::is_exempt(extension) || self.user.allowed.local(extension).is_ok()
+        })?;
+        if !revoked.is_empty() {
+            self.running.retain(|extension| !revoked.contains(&extension.id.to_lowercase()));
+            schema_event = Self::update_configuration(session, &self.running).or(schema_event);
+            session.delta_extensions(&[], &revoked, |_| true)?;
+        }
         if let Some(event) = schema_event {
             session.notify("ExtHostFileSystemEventService", "$onFileEvent", vec![event]);
         }

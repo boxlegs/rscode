@@ -423,13 +423,17 @@ impl Registry {
             && matches!(release.target_platform.as_str(), UNIVERSAL | CURRENT_TARGET_PLATFORM)
             && self.build.is_some_and(|build| build >= release.minimum)
             && matches!(release.runtime.as_deref(), None | Some("javascript" | "wasm"))
-            && (!enforce_policy || self.allowed.is_allowed(&crate::allowed_extensions::Candidate {
-                id: &entry.id,
-                publisher_display_name: entry.id.split_once('.').map(|(publisher, _)| publisher),
-                version: Some(&release.version),
-                pre_release: release.pre_release,
-                target_platform: Some(release.platform()),
-            }).is_ok())
+            && (!enforce_policy || self.check_allowed(entry, release).is_ok())
+    }
+
+    fn check_allowed(&self, entry: &Entry, release: &Release) -> Result<(), crate::allowed_extensions::NotAllowed> {
+        self.allowed.is_allowed(&crate::allowed_extensions::Candidate {
+            id: &entry.id,
+            publisher_display_name: entry.id.split_once('.').map(|(publisher, _)| publisher),
+            version: Some(&release.version),
+            pre_release: release.pre_release,
+            target_platform: Some(release.platform()),
+        })
     }
 
     fn select<'a>(&self, entry: &'a Entry, exact: Option<&str>, preview: bool, enforce_policy: bool) -> Option<&'a Release> {
@@ -528,7 +532,11 @@ impl Registry {
     pub fn installable(&self, id: &str, exact: Option<&str>, preview: bool) -> Result<GalleryExtension> {
         let snapshot = self.snapshot(true)?;
         let entry = snapshot.catalog.entry(id).with_context(|| format!("Extension '{id}' not found"))?;
-        let release = self.select(entry, exact, preview, true).with_context(|| format!("No compatible release of '{id}'"))?;
+        if let Some(release) = self.select(entry, exact, preview, true) {
+            return Ok(self.row(&snapshot, entry, release));
+        }
+        let release = self.select(entry, exact, preview, false).with_context(|| format!("No compatible release of '{id}'"))?;
+        self.check_allowed(entry, release).map_err(crate::stores::vscode::InstallError::NotAllowed)?;
         Ok(self.row(&snapshot, entry, release))
     }
 

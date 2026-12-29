@@ -140,6 +140,9 @@ fn signed_registry_search_install_restart_and_update() {
     let path = stores.download(&latest, Operation::Update, &root, false).unwrap();
     assert_eq!(user.install_gallery(&path, &latest).unwrap().description["version"], "2.0.0");
     payload["revision"] = json!(3);
+    let mut future = release("3.0.0", &v2);
+    future["engines"]["rscode"] = json!(">=1.151.0.2");
+    payload["extensions"][0]["versions"].as_array_mut().unwrap().push(future);
     let mut native = release("1.0.0", &v1);
     native["targetPlatform"] = json!(CURRENT_TARGET_PLATFORM);
     payload["extensions"][0]["versions"].as_array_mut().unwrap().push(native);
@@ -163,7 +166,12 @@ fn signed_registry_search_install_restart_and_update() {
     assert_eq!(stores.get_extensions(&infos, false).unwrap().len(), 1);
     assert!(stores.get_extensions(&infos, true).unwrap().is_empty());
     assert!(stores.get_all_compatible_versions("p.theme", None, false, None).unwrap().is_empty());
-    assert!(stores.installable_extension("p.theme", None, false, None).is_err());
+    let denied = stores.installable_extension("p.theme", None, false, None).unwrap_err();
+    assert!(matches!(denied.downcast_ref::<crate::stores::vscode::InstallError>(), Some(crate::stores::vscode::InstallError::NotAllowed(_))));
+    let incompatible = stores.installable_extension("p.theme", Some("3.0.0"), false, None).unwrap_err();
+    assert_eq!(incompatible.to_string(), "No compatible release of 'p.theme'");
+    stores.allowed().set(Some(&json!({"p.theme":["1.0.0"]})));
+    assert_eq!(stores.installable_extension("p.theme", None, false, None).unwrap().version, "1.0.0");
     stores.allowed().set(None);
     *index.lock().unwrap() = sign(&signer, &catalog(1));
     assert!(stores.download(&latest, Operation::Update, &root, false).is_err());
